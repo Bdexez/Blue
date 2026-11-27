@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .sinkhorn_triton import sinkhorn_forward, triton_ready
+
 
 def sinkhorn_knopp(logits: torch.Tensor, *, iterations: int = 20) -> torch.Tensor:
     """Projeter une matrice carrée [..., N, N] sur les matrices doublement stochastiques.
@@ -13,6 +15,9 @@ def sinkhorn_knopp(logits: torch.Tensor, *, iterations: int = 20) -> torch.Tenso
     produite est non-expansive (norme spectrale <= 1), ce qui stabilise la propagation
     résiduelle sur les réseaux très profonds.
     """
+    if triton_ready(logits):
+        # Sans gradient sur CUDA (décodage) : toutes les itérations en un seul noyau.
+        return sinkhorn_forward(logits, iterations)
     with torch.autocast(device_type=logits.device.type, enabled=False):
         log_matrix = logits.float()
         for _ in range(iterations):

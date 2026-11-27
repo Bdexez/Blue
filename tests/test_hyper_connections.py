@@ -17,6 +17,13 @@ class ManifoldHyperConnectionsTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_cpu_and_training_keep_the_log_domain_iterations(self):
+        # Le noyau Triton (tests/test_cuda_smoke.py) ne sert qu'en inférence sur CUDA.
+        from blue.sinkhorn_triton import triton_ready
+        self.assertFalse(triton_ready(torch.zeros(1, 4, 4)))
+        logits = torch.zeros(1, 4, 4, requires_grad=True)
+        self.assertIsNotNone(sinkhorn_knopp(logits).grad_fn)
+
     def test_config_validation(self):
         base = BlueConfig.preset("tiny")
         for bad in (0, -2, True):

@@ -259,3 +259,23 @@ class TritonEpisodicMemoryTests(unittest.TestCase):
                     fused = layer(x, valid)
                 for value, expected in zip(fused, reference):
                     torch.testing.assert_close(value, expected, rtol=0.0, atol=1e-5 * expected.abs().max().item())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonSinkhornTests(unittest.TestCase):
+    def test_inference_kernel_matches_the_log_domain_iterations(self):
+        from blue.hyper_connections import sinkhorn_knopp
+        from blue.sinkhorn_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Flux en nombre quelconque (non puissance de deux), lots de toutes tailles, logits extrêmes.
+        for shape in ((1, 1, 4, 4), (8, 96, 4, 4), (3, 7, 5, 5), (2, 3, 2, 2), (0, 4, 4), (5, 3, 3)):
+            for scale in (1.0, 30.0):
+                with self.subTest(shape=shape, scale=scale):
+                    logits = torch.randn(shape, device="cuda") * scale
+                    with torch.no_grad():
+                        fused = sinkhorn_knopp(logits, iterations=7)
+                    reference = sinkhorn_knopp(logits.clone().requires_grad_(), iterations=7)  # Boucle PyTorch.
+                    self.assertEqual(fused.dtype, torch.float32)
+                    torch.testing.assert_close(fused, reference.detach(), rtol=1e-5, atol=1e-6)
