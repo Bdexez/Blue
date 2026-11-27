@@ -130,3 +130,70 @@ class CudaSmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonTTTTests(unittest.TestCase):
+    """La récurrence TTT en noyaux Triton reproduit la boucle PyTorch de référence."""
+
+    @staticmethod
+    def _run(layer, x, valid, state, use_triton):
+        layer.use_triton = use_triton
+        layer.zero_grad(set_to_none=True)
+        x = x.detach().clone().requires_grad_(True)
+        state = None if state is None else state.detach().clone().requires_grad_(True)
+        out, final = layer(x, valid, state)
+        weights = torch.linspace(-1.0, 1.0, out.numel(), device=out.device).view_as(out)
+        ((out * weights).sum() + 0.3 * final.sum()).backward()
+        grads = {name: p.grad for name, p in layer.named_parameters() if p.grad is not None}
+        grads["x"] = x.grad
+        if state is not None:
+            grads["state"] = state.grad
+        return out, final, grads
+
+    def test_triton_recurrence_matches_the_loop(self):
+        from blue.modules import RMSNorm
+        from blue.ttt import TTTLinear
+        from blue.ttt_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Relaxation vers W0/b0, positions masquées, état fourni (cache) et K non puissance de deux.
+        for decay in (False, True):
+            for state_dim, heads in ((16, 4), (5, 3)):
+                layer = TTTLinear(32, state_dim, heads, norm_cls=RMSNorm, weight_decay=decay).cuda()
+                with torch.no_grad():
+                    for parameter in layer.parameters():
+                        parameter.add_(torch.randn_like(parameter) * 0.05)
+                for masked in (False, True):
+                    for with_state in (False, True):
+                        with self.subTest(decay=decay, state_dim=state_dim, masked=masked, with_state=with_state):
+                            x = torch.randn(3, 23, 32, device="cuda")
+                            valid = torch.ones(3, 23, dtype=torch.bool, device="cuda")
+                            if masked:
+                                valid[0, :4] = False
+                                valid[2, 15:] = False
+                            state = None
+                            if with_state:
+                                state = layer.initial_state(3, x.device) + 0.1 * torch.randn(
+                                    3, heads, state_dim + 1, state_dim, device="cuda")
+                            loop = self._run(layer, x, valid, state, False)
+                            fused = self._run(layer, x, valid, state, True)
+                            for value, reference in zip(fused[:2], loop[:2]):
+                                torch.testing.assert_close(value, reference, rtol=0.0,
+                                                           atol=1e-5 * reference.abs().max().item())
+                            self.assertEqual(set(fused[2]), set(loop[2]))
+                            for name, grad in loop[2].items():
+                                # Écarts d'arrondi FP32 (ordre des sommes) relatifs à l'amplitude du gradient.
+                                torch.testing.assert_close(fused[2][name], grad, rtol=0.0,
+                                                           atol=1e-4 * grad.abs().max().item(), msg=name)
+                # Sans gradient (inférence) : aucun état intermédiaire conservé, mêmes sorties.
+                with torch.no_grad():
+                    x = torch.randn(2, 9, 32, device="cuda")
+                    valid = torch.ones(2, 9, dtype=torch.bool, device="cuda")
+                    layer.use_triton = False
+                    reference = layer(x, valid)
+                    layer.use_triton = True
+                    fused = layer(x, valid)
+                for value, expected in zip(fused, reference):
+                    torch.testing.assert_close(value, expected, rtol=0.0, atol=1e-5 * expected.abs().max().item())

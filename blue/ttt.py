@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .ttt_triton import triton_ready, ttt_recurrence
+
 
 def _inner_layernorm(z: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor, eps: float = 1e-5):
     return F.layer_norm(z, z.shape[-1:], eps=eps) * gamma + beta
@@ -55,6 +57,8 @@ class TTTLinear(nn.Module):
         self.state_dim = state_dim
         self.n_heads = n_heads
         self.base_lr = float(base_lr)
+        # Sur CUDA, récurrence en noyaux Triton ; False force la boucle PyTorch de référence.
+        self.use_triton = True
         inner_total = n_heads * state_dim
 
         self.qkv_proj = nn.Linear(d_model, 3 * inner_total, bias=False)
@@ -107,43 +111,57 @@ class TTTLinear(nn.Module):
             packed = (initial if state is None else state.float()).flatten(0, 1)  # [BH, K+1, K]
             anchor = initial.flatten(0, 1) if alpha is not None else None
 
-            def steps(values):
-                # unbind : un seul nœud arrière, au lieu d'un tenseur complet par pas indexé.
-                return values.transpose(1, 2).flatten(0, 1).unbind(1)
+            def per_head(values):
+                # [B, T, H, ...] -> [BH, T, ...] : une suite de pas par couple (exemple, tête).
+                return values.transpose(1, 2).flatten(0, 1)
 
-            k_ext = F.pad(k_f, (0, 1), value=1.0)
-            q_ext = F.pad(q_f, (0, 1), value=1.0)
-            k_steps, q_steps = steps(k_ext.unsqueeze(-2)), steps(q_ext.unsqueeze(-2))  # [BH, 1, K+1]
-            k_columns = steps(k_ext.unsqueeze(-1))  # [BH, K+1, 1]
-            gamma_sq = gamma.square().expand(b, -1, -1).flatten(0, 1)  # [BH, K]
-            offset_steps = steps(gamma * (beta - (v_f - k_f)))
-            eta_steps = steps(eta.unsqueeze(-1))  # [BH, 1]
-            alpha_steps = steps(alpha[..., None, None]) if alpha is not None else None
-            mask_steps = None
-            if not bool(valid.all()):
-                mask_steps = steps(valid[:, :, None, None, None].expand(b, t, self.n_heads, 1, 1))
-
-            outputs = []
-            for step in range(t):
-                # 1. Passe avant interne et gradient analytique auto-supervisé.
-                z_k = torch.bmm(k_steps[step], packed).squeeze(1)
-                update = eta_steps[step] * _inner_grad(z_k, gamma_sq, offset_steps[step])
-                # 2. Mise à jour des poids rapides (avec relaxation vers W0/b0 si activée).
-                base = packed
-                if alpha_steps is not None:
-                    base = alpha_steps[step] * packed + (1.0 - alpha_steps[step]) * anchor
-                updated = torch.baddbmm(base, k_columns[step], update.unsqueeze(1), alpha=-1.0)
-                packed = updated if mask_steps is None else torch.where(mask_steps[step], updated, packed)
-                # 3. Inférence du mini-réseau adapté sur la requête courante q_t.
-                outputs.append(torch.bmm(q_steps[step], packed))
+            k_ext = per_head(F.pad(k_f, (0, 1), value=1.0))  # [BH, T, K+1]
+            q_ext = per_head(F.pad(q_f, (0, 1), value=1.0))
+            offset = per_head(gamma * (beta - (v_f - k_f)))  # [BH, T, K]
+            eta_heads = per_head(eta)  # [BH, T]
+            alpha_heads = per_head(alpha) if alpha is not None else None
+            masked = not bool(valid.all())
+            mask = per_head(valid[:, :, None].expand(b, t, self.n_heads)) if masked else None
+            if triton_ready(x) and self.use_triton:
+                z_q, packed = ttt_recurrence(
+                    k_ext, q_ext, offset, eta_heads, alpha_heads, None if mask is None else mask.to(torch.uint8),
+                    gamma.square(), packed, anchor, heads=self.n_heads)
+            else:
+                z_q, packed = self._recurrence_loop(k_ext, q_ext, offset, eta_heads, alpha_heads, mask,
+                                                    gamma.square().expand(b, -1, -1).flatten(0, 1), packed, anchor)
 
             # La normalisation interne des sorties n'alimente pas la récurrence : une seule passe.
-            z_q = torch.cat(outputs, dim=1).view(b, self.n_heads, t, self.state_dim).transpose(1, 2)
+            z_q = z_q.view(b, self.n_heads, t, self.state_dim).transpose(1, 2)
             out = q_f + _inner_layernorm(z_q, gamma, beta)
-            if mask_steps is not None:
+            if masked:
                 out = torch.where(valid[:, :, None, None], out, torch.zeros_like(out))
             next_state = packed.view(b, self.n_heads, self.state_dim + 1, self.state_dim)
 
         out = self.out_norm(out.to(x.dtype)) * gate
         out = self.out_proj(out.reshape(b, t, self.n_heads * self.state_dim)) * valid.unsqueeze(-1)
         return out, next_state
+
+    @staticmethod
+    def _recurrence_loop(k_ext, q_ext, offset, eta, alpha, mask, gamma_sq, packed, anchor):
+        """Référence PyTorch de la récurrence, pas à pas ; mêmes entrées que ``ttt_recurrence``."""
+        # unbind : un seul nœud arrière, au lieu d'un tenseur complet par pas indexé.
+        k_steps, q_steps = k_ext.unsqueeze(-2).unbind(1), q_ext.unsqueeze(-2).unbind(1)  # [BH, 1, K+1]
+        k_columns = k_ext.unsqueeze(-1).unbind(1)  # [BH, K+1, 1]
+        offset_steps = offset.unbind(1)
+        eta_steps = eta.unsqueeze(-1).unbind(1)  # [BH, 1]
+        alpha_steps = alpha[..., None, None].unbind(1) if alpha is not None else None
+        mask_steps = mask[..., None, None].unbind(1) if mask is not None else None
+        outputs = []
+        for step in range(k_ext.size(1)):
+            # 1. Passe avant interne et gradient analytique auto-supervisé.
+            z_k = torch.bmm(k_steps[step], packed).squeeze(1)
+            update = eta_steps[step] * _inner_grad(z_k, gamma_sq, offset_steps[step])
+            # 2. Mise à jour des poids rapides (avec relaxation vers W0/b0 si activée).
+            base = packed
+            if alpha_steps is not None:
+                base = alpha_steps[step] * packed + (1.0 - alpha_steps[step]) * anchor
+            updated = torch.baddbmm(base, k_columns[step], update.unsqueeze(1), alpha=-1.0)
+            packed = updated if mask_steps is None else torch.where(mask_steps[step], updated, packed)
+            # 3. Inférence du mini-réseau adapté sur la requête courante q_t.
+            outputs.append(torch.bmm(q_steps[step], packed))
+        return torch.cat(outputs, dim=1), packed
