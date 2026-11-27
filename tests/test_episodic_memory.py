@@ -16,6 +16,11 @@ class EpisodicMemoryTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_cpu_tensors_use_the_reference_loop(self):
+        # Les noyaux Triton (tests/test_cuda_smoke.py) ne concernent que CUDA ; le CPU garde la boucle.
+        from blue.memory_triton import triton_ready
+        self.assertFalse(triton_ready(torch.zeros(1)))
+
     def test_config_validation(self):
         base = BlueConfig.preset("tiny")
         for bad in (-1, True):

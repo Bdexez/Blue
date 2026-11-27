@@ -197,3 +197,65 @@ class TritonTTTTests(unittest.TestCase):
                     fused = layer(x, valid)
                 for value, expected in zip(fused, reference):
                     torch.testing.assert_close(value, expected, rtol=0.0, atol=1e-5 * expected.abs().max().item())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonEpisodicMemoryTests(unittest.TestCase):
+    """La récurrence de la mémoire épisodique en noyaux Triton reproduit la boucle PyTorch."""
+
+    @staticmethod
+    def _run(layer, x, valid, memory, use_triton):
+        layer.use_triton = use_triton
+        layer.zero_grad(set_to_none=True)
+        x = x.detach().clone().requires_grad_(True)
+        memory = None if memory is None else memory.detach().clone().requires_grad_(True)
+        out, final = layer(x, valid, memory)
+        weights = torch.linspace(-1.0, 1.0, out.numel(), device=out.device).view_as(out)
+        state_weights = torch.linspace(-1.0, 1.0, final.numel(), device=out.device).view_as(final)
+        ((out * weights).sum() + 0.3 * (final * state_weights).sum()).backward()
+        grads = {name: p.grad for name, p in layer.named_parameters() if p.grad is not None}
+        grads["x"] = x.grad
+        if memory is not None:
+            grads["memory"] = memory.grad
+        return out, final, grads
+
+    def test_triton_recurrence_matches_the_loop(self):
+        from blue.memory import EpisodicMemoryBank
+        from blue.memory_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Relaxation vers init_slots, positions masquées, mémoire fournie et tailles non puissances de deux.
+        for decay in (False, True):
+            for d_model, slots, heads in ((64, 8, 4), (48, 5, 3)):
+                layer = EpisodicMemoryBank(d_model, slots, heads, memory_decay=decay).cuda()
+                with torch.no_grad():
+                    for parameter in layer.parameters():
+                        parameter.add_(torch.randn_like(parameter) * 0.05)
+                for masked in (False, True):
+                    for with_memory in (False, True):
+                        with self.subTest(decay=decay, d_model=d_model, masked=masked, with_memory=with_memory):
+                            x = torch.randn(3, 21, d_model, device="cuda")
+                            valid = torch.ones(3, 21, dtype=torch.bool, device="cuda")
+                            if masked:
+                                valid[0, :4] = False
+                                valid[2, 13:] = False
+                            memory = torch.randn(3, slots, d_model, device="cuda") * 0.3 if with_memory else None
+                            loop = self._run(layer, x, valid, memory, False)
+                            fused = self._run(layer, x, valid, memory, True)
+                            for value, reference in zip(fused[:2], loop[:2]):
+                                torch.testing.assert_close(value, reference, rtol=0.0,
+                                                           atol=1e-5 * reference.abs().max().item())
+                            self.assertEqual(set(fused[2]), set(loop[2]))
+                            for name, grad in loop[2].items():
+                                torch.testing.assert_close(fused[2][name], grad, rtol=0.0,
+                                                           atol=1e-4 * grad.abs().max().item(), msg=name)
+                with torch.no_grad():  # Inférence : aucun état intermédiaire conservé.
+                    x = torch.randn(2, 9, d_model, device="cuda")
+                    valid = torch.ones(2, 9, dtype=torch.bool, device="cuda")
+                    layer.use_triton = False
+                    reference = layer(x, valid)
+                    layer.use_triton = True
+                    fused = layer(x, valid)
+                for value, expected in zip(fused, reference):
+                    torch.testing.assert_close(value, expected, rtol=0.0, atol=1e-5 * expected.abs().max().item())
