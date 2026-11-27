@@ -188,8 +188,14 @@ class JointDataset(Dataset):
         if "tabular_num" in record:
             item["tabular_num"] = numeric_tensor(record["tabular_num"])
             if "tabular_cat" in record:
-                raw_cat = [-1 if v is None else v for v in record["tabular_cat"]]
-                item["tabular_cat"] = torch.tensor(raw_cat, dtype=torch.long)
+                raw_cat = record["tabular_cat"]
+                # torch.tensor(..., dtype=long) tronquerait 1.7 en 1 sans erreur ; les
+                # flottants entiers (2.0, fréquents dans les exports avec valeurs manquantes) restent admis.
+                if not isinstance(raw_cat, list) or any(
+                        v is not None and not (type(v) is int or (type(v) is float and v.is_integer()))
+                        for v in raw_cat):
+                    raise ValueError("tabular_cat doit être une liste d'entiers (null pour manquant)")
+                item["tabular_cat"] = torch.tensor([-1 if v is None else int(v) for v in raw_cat], dtype=torch.long)
         if "video" in record:
             item["video"] = numeric_tensor(record["video"])
         if "class_label" in record:
@@ -235,6 +241,37 @@ class JointDataset(Dataset):
             raise ValueError(f"graph_edges doit avoir la forme [N, N, graph_edge_features], reçu {list(edges.shape)}")
         if "point_features" in item and item["point_features"].size(0) != item["points"].size(0):
             raise ValueError("point_features doit avoir autant de lignes que points")
+        self._check_limits(item)
+
+    def _check_limits(self, item):
+        """Mêmes bornes que ``Blue._validate``, signalées ici avec la ligne fautive.
+
+        Sinon un seul exemple trop long ou non fini arrêtait l'entraînement au premier
+        lot qui le contenait, sans indiquer quelle ligne du fichier corriger.
+        """
+        c = self.config
+        for name, flag in (("audio", "audio_enabled"), ("graph_nodes", "graph_enabled"),
+                           ("points", "pointcloud_enabled"), ("tabular_num", "tabular_enabled"),
+                           ("video", "video_enabled")):
+            if name in item and not getattr(c, flag):
+                raise ValueError(f"{name} nécessite {flag}=True dans la configuration")
+        for name, axis, limit in (("series", 0, "max_series_len"), ("audio", 1, "max_audio_len"),
+                                  ("graph_nodes", 0, "max_graph_nodes"), ("points", 0, "max_pointcloud_points"),
+                                  ("video", 1, "max_video_frames")):
+            if name in item and item[name].size(axis) > getattr(c, limit):
+                raise ValueError(f"{name} dépasse {limit} ({item[name].size(axis)} > {getattr(c, limit)})")
+        for name in ("images", "audio", "graph_nodes", "graph_edges", "points", "point_features", "video"):
+            if name in item and not torch.isfinite(item[name]).all():
+                field = "image" if name == "images" else name
+                raise ValueError(f"{field} doit contenir des nombres finis")
+        if "tabular_num" in item and torch.isinf(item["tabular_num"]).any():
+            raise ValueError("tabular_num ne peut pas contenir de valeurs infinies (null pour une valeur manquante)")
+        if "tabular_cat" in item:
+            if c.tabular_cat_features == 0:
+                raise ValueError("tabular_cat nécessite tabular_cat_features > 0")
+            categories = item["tabular_cat"]
+            if (categories < -1).any() or (categories >= c.tabular_cat_cardinality).any():
+                raise ValueError("tabular_cat doit appartenir à [-1, tabular_cat_cardinality - 1] (null pour manquant)")
 
 
 def collate_records(items):

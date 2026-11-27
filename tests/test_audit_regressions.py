@@ -314,6 +314,56 @@ class RecordShapeTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, rf"data.jsonl:2: {field} doit avoir la forme"):
                         dataset[1]
 
+    def test_records_outside_the_model_limits_are_rejected_with_their_line(self):
+        # Chaque exemple était accepté à la lecture puis refusé par le modèle, sans numéro
+        # de ligne, au premier lot qui le contenait : l'entraînement s'arrêtait en cours de route.
+        import json
+        import tempfile
+        from pathlib import Path
+        from blue.data import JointDataset
+        config = replace(BlueConfig.preset("tiny"), audio_enabled=True, graph_enabled=True,
+                         pointcloud_enabled=True, tabular_enabled=True, tabular_cat_features=2,
+                         video_enabled=True)
+        c = config
+        frame = [[[0.0] * c.video_size] * c.video_size]
+        cases = {
+            "series dépasse max_series_len": {"series": [[0.0] * c.series_features] * (c.max_series_len + 1)},
+            "audio dépasse max_audio_len": {"audio": [[0.0] * (c.max_audio_len + 1)] * c.audio_channels},
+            "graph_nodes dépasse max_graph_nodes": {
+                "graph_nodes": [[0.0] * c.graph_node_features] * (c.max_graph_nodes + 1)},
+            "points dépasse max_pointcloud_points": {"points": [[0.0] * 3] * (c.max_pointcloud_points + 1)},
+            "video dépasse max_video_frames": {"video": [frame * (c.max_video_frames + 1)] * c.video_channels},
+            "image doit contenir des nombres finis": {
+                "image": [[[float("nan")] * c.image_size] * c.image_size] * c.image_channels},
+            "points doit contenir des nombres finis": {"points": [[float("inf"), 0.0, 0.0]]},
+            "tabular_num ne peut pas contenir de valeurs infinies": {
+                "tabular_num": [float("inf")] * c.tabular_num_features},
+            r"tabular_cat doit appartenir à \[-1": {
+                "tabular_num": [0.0] * c.tabular_num_features, "tabular_cat": [0, c.tabular_cat_cardinality]},
+            "tabular_cat doit être une liste d'entiers": {
+                "tabular_num": [0.0] * c.tabular_num_features, "tabular_cat": [0, 1.5]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.jsonl"
+            for message, record in cases.items():
+                with self.subTest(message):
+                    path.write_text('{"text": "ok"}\n' + json.dumps(record) + "\n", encoding="utf-8")
+                    dataset = JointDataset(path, config, allow_mixed=True)
+                    dataset[0]
+                    with self.assertRaisesRegex(ValueError, rf"data.jsonl:2: {message}"):
+                        dataset[1]
+            # Valeurs limites admises : longueur maximale, null et flottant entier en catégorie.
+            path.write_text(json.dumps({
+                "series": [[0.0] * c.series_features] * c.max_series_len,
+                "tabular_num": [None] * c.tabular_num_features, "tabular_cat": [None, 2.0]}) + "\n",
+                encoding="utf-8")
+            item = JointDataset(path, config)[0]
+            self.assertEqual(item["tabular_cat"].tolist(), [-1, 2])
+            # Modalité désactivée dans la configuration du modèle.
+            path.write_text(json.dumps({"audio": [[0.0] * 8] * c.audio_channels}) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "data.jsonl:1: audio nécessite audio_enabled=True"):
+                JointDataset(path, BlueConfig.preset("tiny"))[0]
+
 
 class ExtraModalityCoverageTests(unittest.TestCase):
     def test_split_audit_compares_and_accepts_every_input_modality(self):
