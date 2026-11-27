@@ -12,6 +12,7 @@ from .config import BlueConfig
 from .fsq import FiniteScalarQuantizer
 from .hyper_connections import ManifoldHyperConnection
 from .hyperbolic import poincare_exp0, poincare_pairwise_distance
+from .norm_triton import stable_rms_norm, triton_ready as stable_norm_triton_ready
 from .sparse_attention import CompressedBlockSparseAttention
 from .ragged import map_valid_rows
 from .spectral import SpectralTemporalMixer
@@ -49,6 +50,14 @@ class RMSNorm(nn.Module):
                 # fusionné, sans arrondi intermédiaire vers le dtype réduit de l'entrée.
                 return F.rms_norm(x.float(), x.shape[-1:], self.weight, eps=self.eps)
             normalized = F.rms_norm(x.float(), x.shape[-1:], eps=self.eps)
+        elif x.is_cuda and x.dtype != torch.float64 and x.numel() <= 16384:
+            # Petits tenseurs (décodage) : toute valeur finie FP32/BF16/FP16 est inférieure à 3.4e38, son
+            # carré (1.2e77) tient en FP64 ; un seul noyau fusionné, sans débordement. Au-delà, le FP64
+            # des GPU grand public devient plus lent que la mise à l'échelle.
+            normalized = F.rms_norm(x.double(), x.shape[-1:], eps=self.eps)
+        elif stable_norm_triton_ready(x, self.eps):
+            # Même mise à l'échelle par ligne, en un noyau par passe au lieu d'une dizaine.
+            normalized = stable_rms_norm(x, self.eps)
         else:
             # Le facteur détaché s'élimine algébriquement ; il borne les carrés
             # sans modifier le gradient, même pour des activations très grandes.

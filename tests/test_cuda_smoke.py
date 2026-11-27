@@ -279,3 +279,25 @@ class TritonSinkhornTests(unittest.TestCase):
                     reference = sinkhorn_knopp(logits.clone().requires_grad_(), iterations=7)  # Boucle PyTorch.
                     self.assertEqual(fused.dtype, torch.float32)
                     torch.testing.assert_close(fused, reference.detach(), rtol=1e-5, atol=1e-6)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class StableNormCudaTests(unittest.TestCase):
+    def test_small_fp64_and_large_triton_paths_match_the_exact_formula(self):
+        from blue.modules import RMSNorm
+        torch.manual_seed(0)
+        # (1, 768) et (7, 1000) : FP64 fusionné ; (8, 4096) et (5, 3000, 8) : noyau Triton (ou mise à l'échelle).
+        for shape in ((1, 768), (7, 1000), (8, 4096), (5, 3000, 8)):
+            for magnitude in (1.0, 1e30, 1e-30):
+                with self.subTest(shape=shape, magnitude=magnitude):
+                    norm = RMSNorm(shape[-1], stable=True).cuda()
+                    x = (torch.randn(shape, device="cuda") * magnitude).requires_grad_()
+                    direction = torch.randn(shape, device="cuda")
+                    value = norm(x)
+                    (grad,) = torch.autograd.grad((value * direction).sum(), x)
+                    exact_x = x.detach().double().requires_grad_()
+                    exact = exact_x * torch.rsqrt(exact_x.square().mean(-1, keepdim=True) + norm.eps)
+                    (exact_grad,) = torch.autograd.grad((exact * direction.double()).sum(), exact_x)
+                    torch.testing.assert_close(value.double(), exact, rtol=1e-5, atol=1e-6)
+                    torch.testing.assert_close(grad.double(), exact_grad, rtol=0.0,
+                                               atol=1e-5 * exact_grad.abs().max().item())
