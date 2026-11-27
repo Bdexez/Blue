@@ -263,7 +263,7 @@ class TritonEpisodicMemoryTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class TritonSinkhornTests(unittest.TestCase):
-    def test_inference_kernel_matches_the_log_domain_iterations(self):
+    def test_kernels_match_the_log_domain_iterations(self):
         from blue.hyper_connections import sinkhorn_knopp
         from blue.sinkhorn_triton import triton
         if triton is None:
@@ -273,12 +273,19 @@ class TritonSinkhornTests(unittest.TestCase):
         for shape in ((1, 1, 4, 4), (8, 96, 4, 4), (3, 7, 5, 5), (2, 3, 2, 2), (0, 4, 4), (5, 3, 3)):
             for scale in (1.0, 30.0):
                 with self.subTest(shape=shape, scale=scale):
-                    logits = torch.randn(shape, device="cuda") * scale
-                    with torch.no_grad():
-                        fused = sinkhorn_knopp(logits, iterations=7)
-                    reference = sinkhorn_knopp(logits.clone().requires_grad_(), iterations=7)  # Boucle PyTorch.
+                    logits = torch.randn(shape) * scale
+                    direction = torch.randn(shape)
+                    reference_logits = logits.clone().requires_grad_()  # Itérations PyTorch sur CPU.
+                    reference = sinkhorn_knopp(reference_logits, iterations=7)
+                    (reference * direction).sum().backward()
+                    fused_logits = logits.cuda().requires_grad_()
+                    fused = sinkhorn_knopp(fused_logits, iterations=7)
+                    (fused * direction.cuda()).sum().backward()
                     self.assertEqual(fused.dtype, torch.float32)
-                    torch.testing.assert_close(fused, reference.detach(), rtol=1e-5, atol=1e-6)
+                    torch.testing.assert_close(fused.cpu(), reference.detach(), rtol=1e-5, atol=1e-6)
+                    torch.testing.assert_close(fused_logits.grad.cpu(), reference_logits.grad, rtol=1e-4, atol=1e-5)
+                    with torch.no_grad():
+                        torch.testing.assert_close(sinkhorn_knopp(logits.cuda(), iterations=7), fused.detach())
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")

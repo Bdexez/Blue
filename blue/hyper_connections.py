@@ -16,7 +16,7 @@ def sinkhorn_knopp(logits: torch.Tensor, *, iterations: int = 20) -> torch.Tenso
     résiduelle sur les réseaux très profonds.
     """
     if triton_ready(logits):
-        # Sans gradient sur CUDA (décodage) : toutes les itérations en un seul noyau.
+        # Sur CUDA : toutes les itérations en un noyau, et une passe arrière qui les refait au lieu de les conserver.
         return sinkhorn_forward(logits, iterations)
     with torch.autocast(device_type=logits.device.type, enabled=False):
         log_matrix = logits.float()
