@@ -66,10 +66,6 @@ class CudaSmokeTests(unittest.TestCase):
             with self.subTest(changes):
                 torch.manual_seed(0)
                 model = Blue(replace(BlueConfig.preset("small"), **changes)).cuda()
-                with torch.no_grad():  # Coefficients KAN non nuls, sinon le terme ajouté est invisible.
-                    for module in model.modules():
-                        if getattr(module, "kan_coeffs", None) is not None:
-                            module.kan_coeffs.normal_(0.0, 0.1)
                 batch = synthetic_batch(model.config, batch_size=8, device="cuda")
                 self.assertTrue(model.blocks[0].moe._grouped_gemm_ready(
                     torch.zeros(64, model.config.d_model, device="cuda")))
@@ -86,6 +82,13 @@ class CudaSmokeTests(unittest.TestCase):
                 for name, p in model.named_parameters():
                     if p.grad is not None:  # Tous les paramètres, pas seulement les experts.
                         torch.testing.assert_close(grouped[name], p.grad, rtol=1e-3, atol=1e-6)
+
+    def test_kan_experts_stay_on_the_expert_loop(self):
+        # Les coefficients KAN rassemblés par ligne recevraient un gradient nul (et non None)
+        # pour les experts sans jeton : ces experts doivent rester sur la boucle.
+        model = Blue(replace(BlueConfig.preset("small"), kan_degree=3)).cuda()
+        self.assertFalse(model.blocks[0].moe._grouped_gemm_ready(
+            torch.zeros(64, model.config.d_model, device="cuda")))
 
     def test_grouped_expert_matmuls_do_not_increase_peak_memory(self):
         from unittest import mock

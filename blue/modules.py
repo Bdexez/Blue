@@ -894,7 +894,8 @@ class SparseMoE(nn.Module):
         Chaque ligne doit appartenir à un groupe : _grouped_mm ne calcule pas les lignes
         hors groupes, y compris leur gradient d'entrée, laissé non initialisé. Les experts
         nuls forment donc des groupes à poids nuls (constants), et leurs contributions sont
-        écartées, comme dans la boucle qui ne les calcule pas.
+        écartées, comme dans la boucle qui ne les calcule pas. Les experts KAN restent sur
+        la boucle (voir ``_grouped_gemm_ready``).
         """
         rows = order // self.top_k  # Créneaux triés par expert (tri stable).
         offsets = slot_counts.cumsum(0).to(torch.int32)  # Experts réels puis nuls : toutes les lignes.
@@ -905,21 +906,7 @@ class SparseMoE(nn.Module):
             up_gate += [up_gate[0].new_zeros(up_gate[0].shape)] * self.n_null
             down += [down[0].new_zeros(down[0].shape)] * self.n_null
         gate, up = _GroupedLinear.apply(tokens[rows].to(dtype), offsets, *up_gate).chunk(2, dim=-1)
-        activation = F.silu(gate)
-        if self.experts[0].kan_coeffs is not None:
-            # Même terme de Tchebychev que SwiGLU, avec les coefficients de l'expert de chaque ligne.
-            coefficients = [expert.kan_coeffs for expert in self.experts]
-            coefficients += [coefficients[0].new_zeros(coefficients[0].shape)] * self.n_null
-            per_row = torch.stack(coefficients).float()[flat_selected[order]]  # [S, degré - 1, H]
-            with torch.autocast(device_type="cuda", enabled=False):
-                z = torch.tanh(gate.float())
-                previous, current = torch.ones_like(z), z
-                chebyshev = torch.zeros_like(z)
-                for index in range(self.experts[0].kan_degree - 1):
-                    previous, current = current, 2.0 * z * current - previous
-                    chebyshev = chebyshev + current * per_row[:, index]
-            activation = activation + chebyshev.to(activation.dtype)
-        outputs = _GroupedLinear.apply(activation * up, offsets, *down)
+        outputs = _GroupedLinear.apply(F.silu(gate) * up, offsets, *down)
         contributions = outputs * weights.reshape(-1)[order, None].to(outputs.dtype)
         if self.n_null:
             routed = (flat_selected[order] < self.n_experts).unsqueeze(-1)
