@@ -21,7 +21,8 @@ except ImportError:  # PyTorch sans Triton (CPU, certaines plateformes) : boucle
 
 
 def triton_ready(x: torch.Tensor) -> bool:
-    return triton is not None and x.is_cuda
+    # Triton ne génère pas de code pour les GPU antérieurs à Volta (capacité 7.0).
+    return triton is not None and x.is_cuda and torch.cuda.get_device_capability(x.device) >= (7, 0)
 
 
 if triton is not None:

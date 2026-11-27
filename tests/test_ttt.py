@@ -16,6 +16,11 @@ class TTTLinearTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_cpu_tensors_use_the_reference_loop(self):
+        # Les noyaux Triton (tests/test_cuda_smoke.py) ne concernent que CUDA ; le CPU garde la boucle.
+        from blue.ttt_triton import triton_ready
+        self.assertFalse(triton_ready(torch.zeros(1)))
+
     def test_config_validation_and_analytical_layernorm_grad(self):
         base = BlueConfig.preset("tiny")
         for bad in (
