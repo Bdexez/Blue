@@ -421,6 +421,8 @@ class VerifierInvariantTests(unittest.TestCase):
         for name in ("text_padding_passed", "gradient_checkpointing_passed"):
             self.assertIs(report["checks"][name], True)
         self.assertFalse(config.gradient_checkpointing)  # L'option basculée est restaurée.
+        # Sur CPU, le calcul est déterministe : aucun bruit mesuré, écart nul exigé à 1e-4 près.
+        self.assertEqual(report["checks"]["gradient_checkpointing_noise_rel_diff"], 0.0)
 
 
 class LeftPaddingTests(unittest.TestCase):

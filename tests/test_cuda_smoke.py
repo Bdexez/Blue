@@ -57,6 +57,14 @@ class CudaSmokeTests(unittest.TestCase):
         for name, value in first.items():
             self.assertTrue(torch.equal(value, second[name]), name)
 
+    def test_verify_passes_with_residual_streams(self):
+        # Gradients de hyper-connexions mathématiquement nuls (flux identiques) : du bruit d'arrondi
+        # que l'ancien écart relatif par paramètre portait au-delà de 1 sur GPU (faux échec).
+        from blue.verifier import verify_architecture
+        report = verify_architecture(replace(BlueConfig.preset("tiny"), residual_streams=4, stable_rms_norm=True),
+                                     device="cuda")
+        self.assertTrue(report["passed"], report["checks"])
+
     def test_grouped_expert_matmuls_match_the_expert_loop(self):
         from unittest import mock
         from blue.modules import SparseMoE

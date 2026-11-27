@@ -135,13 +135,27 @@ def _verify(config, *, seed, dev, device):
         loss_b, fingerprint_b = gradient_fingerprint()
     finally:
         model.config.gradient_checkpointing = original
-    # Écarts rapportés à la norme de chaque gradient : nuls sur CPU (calcul déterministe),
-    # de l'ordre de l'arrondi sur GPU, où les additions atomiques varient d'un appel à l'autre.
-    checkpoint_diff = max([abs(loss_a - loss_b) / max(abs(loss_a), 1e-12)] + [
-        abs(x - y) / max(fingerprint_a[name][1], 1e-12)
-        for name in fingerprint_a for x, y in zip(fingerprint_a[name], fingerprint_b.get(name, (float("nan"),) * 2))])
+    # Plancher à 1e-6 fois la norme globale : un gradient mathématiquement nul (hyper-connexions
+    # à flux encore identiques : 1e-12 pour une norme globale de 12) n'est que bruit d'arrondi,
+    # que la division par sa propre norme transformait en écart relatif supérieur à 1 sur GPU.
+    floor = max(1e-6 * sum(norm ** 2 for _, norm in fingerprint_a.values()) ** 0.5, 1e-12)
+
+    def relative_gap(loss, fingerprint):
+        return max([abs(loss_a - loss) / max(abs(loss_a), 1e-12)] + [
+            abs(x - y) / max(fingerprint_a[name][1], floor)
+            for name in fingerprint_a for x, y in zip(fingerprint_a[name], fingerprint.get(name, (float("nan"),) * 2))])
+
+    checkpoint_diff = relative_gap(loss_b, fingerprint_b)
+    # Écarts nuls sur CPU (calcul déterministe). Sur GPU, les additions atomiques varient d'un appel
+    # à l'autre : le même calcul refait sans basculer l'option mesure ce bruit, que le recalcul
+    # ne doit pas dépasser de beaucoup.
+    noise = 0.0
+    if torch.device(device).type != "cpu":
+        noise = relative_gap(*gradient_fingerprint())
     checks["gradient_checkpointing_max_rel_diff"] = round(checkpoint_diff, 10)
-    checks["gradient_checkpointing_passed"] = set(fingerprint_a) == set(fingerprint_b) and checkpoint_diff <= 1e-4
+    checks["gradient_checkpointing_noise_rel_diff"] = round(noise, 10)
+    checks["gradient_checkpointing_passed"] = (set(fingerprint_a) == set(fingerprint_b)
+                                               and checkpoint_diff <= max(1e-4, 4 * noise))
 
     passed = all(v for k, v in checks.items() if k.endswith("_passed") or k.endswith("_finite"))
     return {"passed": passed, "checks": checks}
