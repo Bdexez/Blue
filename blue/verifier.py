@@ -147,15 +147,16 @@ def _verify(config, *, seed, dev, device):
 
     checkpoint_diff = relative_gap(loss_b, fingerprint_b)
     # Écarts nuls sur CPU (calcul déterministe). Sur GPU, les additions atomiques varient d'un appel
-    # à l'autre : le même calcul refait sans basculer l'option mesure ce bruit, que le recalcul
-    # ne doit pas dépasser de beaucoup.
-    noise = 0.0
+    # à l'autre (1e-5 à 2.5e-4 sur les configurations de référence) : le même calcul refait sans
+    # basculer l'option mesure ce bruit, que le recalcul ne doit pas dépasser de beaucoup. Une erreur
+    # réelle de recalcul (aléa du dropout, gradient manquant) donne des écarts de 1e-1 à 1.
+    noise, tolerance = 0.0, 1e-4
     if torch.device(device).type != "cpu":
-        noise = relative_gap(*gradient_fingerprint())
+        noise, tolerance = relative_gap(*gradient_fingerprint()), 5e-4
     checks["gradient_checkpointing_max_rel_diff"] = round(checkpoint_diff, 10)
     checks["gradient_checkpointing_noise_rel_diff"] = round(noise, 10)
     checks["gradient_checkpointing_passed"] = (set(fingerprint_a) == set(fingerprint_b)
-                                               and checkpoint_diff <= max(1e-4, 4 * noise))
+                                               and checkpoint_diff <= max(tolerance, 4 * noise))
 
     passed = all(v for k, v in checks.items() if k.endswith("_passed") or k.endswith("_finite"))
     return {"passed": passed, "checks": checks}
