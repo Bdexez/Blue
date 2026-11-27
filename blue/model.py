@@ -649,19 +649,22 @@ class Blue(nn.Module):
                     result = checkpoint(block, x, valid, latents, v0=v0, q0=q0, dense=dense,
                                         position_shift=position_shift, use_reentrant=False)
                 else:
+                    # Avec cache (génération, sans cibles) : pertes de routage inutiles.
                     result = block(
                         x, valid, latents, offset=offset,
                         cache=None if cache is None else cache.layers[cache_slot],
                         use_cache=use_cache, v0=v0, q0=q0, dense=dense, position_shift=position_shift,
+                        auxiliary=not use_cache,
                     )
                     if use_cache:
                         next_layers.append(result.cache)
                 x = result.hidden
                 if index == 0:
                     v0, q0 = result.v_first, result.q_first
-                balance_losses.append(result.balance)
-                z_losses.append(result.z_loss)
-                entropy_losses.append(result.router_entropy)
+                if result.balance is not None:
+                    balance_losses.append(result.balance)
+                    z_losses.append(result.z_loss)
+                    entropy_losses.append(result.router_entropy)
                 if result.depth_loss is not None:
                     depth_losses.append(result.depth_loss)
                 layer_usage[index] = (result.usage if layer_usage[index] is None
@@ -849,12 +852,16 @@ class Blue(nn.Module):
             forecast = self.forecast_adapter(forecast, adapter_context)
 
         auxiliary_text_losses = {}
-        losses = {
-            "balance": torch.stack(balance_losses).mean(),
-            "router_z": torch.stack(z_losses).mean(),
-        }
         c = self.config
-        total = c.balance_weight * losses["balance"] + c.router_z_weight * losses["router_z"]
+        if balance_losses:
+            losses = {
+                "balance": torch.stack(balance_losses).mean(),
+                "router_z": torch.stack(z_losses).mean(),
+            }
+            total = c.balance_weight * losses["balance"] + c.router_z_weight * losses["router_z"]
+        else:  # Passe avec cache : les pertes de routage ne sont pas calculées.
+            losses = {}
+            total = torch.zeros((), device=hidden.device)
         if c.moe_entropy_weight > 0.0 and entropy_losses:
             losses["router_entropy"] = torch.stack(entropy_losses).mean()
             total = total + c.moe_entropy_weight * losses["router_entropy"]

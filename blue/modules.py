@@ -913,14 +913,14 @@ class SparseMoE(nn.Module):
             contributions = torch.where(routed, contributions, torch.zeros_like(contributions))
         return mixed.index_add(0, rows, contributions.to(mixed.dtype))
 
-    def _finish(self, x, flat, indices, mixed, slot_counts, flat_selected, probs, scores, entropy):
+    def _finish(self, x, flat, indices, mixed, slot_counts, flat_selected, probs, scores, entropy, auxiliary):
         mixed = mixed.to(flat.dtype)
         result = (mixed if indices is None else torch.zeros_like(flat).index_copy(0, indices, mixed)).view_as(x)
         full_fraction = slot_counts.float() / flat_selected.numel()
         # Conservée détachée : la lecture seule (propriété) synchronise le GPU.
         self._null_fraction = full_fraction[self.n_experts:].sum().detach() if self.n_null > 0 else None
-        balance = self.total_slots * (probs.mean(0) * full_fraction).sum()
-        z_loss = scores.logsumexp(-1).square().mean()
+        balance = self.total_slots * (probs.mean(0) * full_fraction).sum() if auxiliary else None
+        z_loss = scores.logsumexp(-1).square().mean() if auxiliary else None
         return result, balance, z_loss, full_fraction[:self.n_experts].detach(), entropy
 
     @torch.no_grad()
@@ -933,13 +933,14 @@ class SparseMoE(nn.Module):
         self.expert_bias.add_(self.router_bias_update_rate * torch.sign(error))
         self.expert_bias.sub_(self.expert_bias.mean())
 
-    def forward(self, x, valid, *, dense=None):
+    def forward(self, x, valid, *, dense=None, auxiliary=True):
+        """auxiliary=False (génération avec cache) : ni entropie, ni équilibrage, ni z-loss (None)."""
         flat = x.reshape(-1, x.size(-1))
         # dense : toutes les positions sont valides, sans synchronisation par nonzero.
         indices = None if dense else valid.reshape(-1).nonzero(as_tuple=True)[0]
         tokens = flat if indices is None else flat[indices]
         if tokens.size(0) == 0:
-            zero = x.sum() * 0
+            zero = x.sum() * 0 if auxiliary else None
             self._null_fraction = None
             return torch.zeros_like(x), zero, zero, x.new_zeros(self.n_experts), zero
         # Router en fp32 pour éviter la saturation en bf16/fp16.
@@ -955,8 +956,9 @@ class SparseMoE(nn.Module):
                 inv_temp = torch.exp(-self.router_log_temp.float().clamp(-2.0, 2.0))
                 scores = scores * inv_temp
             probs = scores.softmax(-1)
-            log_probs = scores.log_softmax(-1)
-            entropy = -(probs * log_probs).sum(-1).mean() / math.log(max(self.total_slots, 2))
+            entropy = None
+            if auxiliary:
+                entropy = -(probs * scores.log_softmax(-1)).sum(-1).mean() / math.log(max(self.total_slots, 2))
             if self.expert_bias is not None:
                 bias = (F.pad(self.expert_bias.float(), (0, self.n_null))
                         if self.n_null > 0 else self.expert_bias.float())
@@ -995,7 +997,7 @@ class SparseMoE(nn.Module):
         flat_weights = weights.reshape(-1)
         if self._grouped_gemm_ready(tokens):
             mixed = self._grouped_gemm_experts(tokens, mixed, order, slot_counts, weights, flat_selected)
-            return self._finish(x, flat, indices, mixed, slot_counts, flat_selected, probs, scores, entropy)
+            return self._finish(x, flat, indices, mixed, slot_counts, flat_selected, probs, scores, entropy, auxiliary)
         rows_all, contributions = [], []
         start = 0
         for expert, count in zip(self.experts, slot_counts[:self.n_experts].tolist()):
@@ -1009,7 +1011,7 @@ class SparseMoE(nn.Module):
             start += count
         if contributions:
             mixed = mixed.index_add(0, torch.cat(rows_all), torch.cat(contributions).to(mixed.dtype))
-        return self._finish(x, flat, indices, mixed, slot_counts, flat_selected, probs, scores, entropy)
+        return self._finish(x, flat, indices, mixed, slot_counts, flat_selected, probs, scores, entropy, auxiliary)
 
 
 class EncoderBlock(nn.Module):
@@ -1327,7 +1329,7 @@ class DecoderBlock(nn.Module):
                 self.ls_moe.fill_(self.ls_init)
 
     def forward(self, x, valid, context, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
-                position_shift=None):
+                position_shift=None, auxiliary=True):
         if self.hc_attn is not None:
             h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
             h = self.norm1(self.hc_attn.combine_input(x, h_pre))
@@ -1394,10 +1396,10 @@ class DecoderBlock(nn.Module):
                 mean_prob = (depth_prob * valid.float()).sum() / valid.sum().clamp_min(1)
                 depth_loss = (mean_prob - self.depth_capacity).square()
             selected = valid & (depth_prob >= 0.5)
-            update, balance, z_loss, usage, entropy = self.moe(moe_in, selected)
+            update, balance, z_loss, usage, entropy = self.moe(moe_in, selected, auxiliary=auxiliary)
             update = update * depth_prob.to(update.dtype).unsqueeze(-1)
         else:
-            update, balance, z_loss, usage, entropy = self.moe(moe_in, valid, dense=dense)
+            update, balance, z_loss, usage, entropy = self.moe(moe_in, valid, dense=dense, auxiliary=auxiliary)
         if adaln_gate is not None:
             update = update * (1.0 + adaln_gate.to(update.dtype))
         if self.ls_moe is not None:
