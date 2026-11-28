@@ -340,3 +340,35 @@ class TritonSecondOrderTests(unittest.TestCase):
                 (grad,) = torch.autograd.grad(layer(x).square().sum(), x, create_graph=True)
                 with self.assertRaises(RuntimeError):
                     grad.sum().backward()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonDecodeMoETests(unittest.TestCase):
+    def test_decode_kernel_matches_the_expert_loop(self):
+        from unittest import mock
+        import blue.modules as modules
+        from blue.moe_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        # Experts nuls, top_k de 1 à 3, poids FP32 et BF16, un ou plusieurs tokens, positions masquées.
+        for top_k, n_null, dtype, tokens in ((2, 0, torch.float32, 1), (1, 2, torch.float32, 5),
+                                             (3, 2, torch.bfloat16, 7), (2, 1, torch.float32, 32)):
+            with self.subTest(top_k=top_k, n_null=n_null, dtype=dtype, tokens=tokens):
+                torch.manual_seed(0)
+                config = replace(BlueConfig.preset("tiny"), top_k=top_k, moe_null_experts=n_null)
+                moe = modules.SparseMoE(config).cuda().to(dtype).eval()
+                x = torch.randn(2, tokens, config.d_model, device="cuda", dtype=dtype)
+                valid = torch.ones(2, tokens, dtype=torch.bool, device="cuda")
+                valid[1, 0] = False
+                with torch.no_grad():
+                    fused = moe(x, valid, auxiliary=False)
+                    with mock.patch.object(modules, "moe_triton_ready", return_value=False):
+                        loop = moe(x, valid, auxiliary=False)
+                tolerance = dict(rtol=2e-2, atol=2e-2) if dtype == torch.bfloat16 else dict(rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(fused[0], loop[0], **tolerance)
+                torch.testing.assert_close(fused[3], loop[3])
+        # Entraînement (gradient requis) : jamais ce chemin d'inférence.
+        moe = modules.SparseMoE(BlueConfig.preset("tiny")).cuda()
+        x = torch.randn(1, 3, moe.router.in_features, device="cuda", requires_grad=True)
+        with mock.patch.object(modules, "routed_experts", side_effect=AssertionError("chemin d'inférence")):
+            moe(x, torch.ones(1, 3, dtype=torch.bool, device="cuda"))[0].sum().backward()

@@ -12,6 +12,7 @@ from .config import BlueConfig
 from .fsq import FiniteScalarQuantizer
 from .hyper_connections import ManifoldHyperConnection
 from .hyperbolic import poincare_exp0, poincare_pairwise_distance
+from .moe_triton import routed_experts, triton_ready as moe_triton_ready
 from .norm_triton import stable_rms_norm, triton_ready as stable_norm_triton_ready
 from .sparse_attention import CompressedBlockSparseAttention
 from .ragged import map_valid_rows
@@ -883,6 +884,15 @@ class SparseMoE(nn.Module):
             with torch.no_grad():
                 self.routed_log_scale.zero_()
 
+    def _plain_experts(self) -> bool:
+        """Experts SwiGLU sans KAN, DoRA ni quantification, poids contigus d'un même type."""
+        dtype = self.experts[0].up_gate.weight.dtype
+        return all(type(expert) is SwiGLU and expert.kan_coeffs is None
+                   and type(expert.up_gate) is nn.Linear and type(expert.down) is nn.Linear
+                   and expert.up_gate.weight.dtype == dtype and expert.down.weight.dtype == dtype
+                   and expert.up_gate.weight.is_contiguous() and expert.down.weight.is_contiguous()
+                   for expert in self.experts)
+
     def _grouped_gemm_ready(self, tokens) -> bool:
         """Multiplications groupées natives (CUDA) pour des experts SwiGLU standards."""
         # En dessous d'environ 64 jetons (décodage), empiler les poids des experts coûte plus
@@ -1002,6 +1012,11 @@ class SparseMoE(nn.Module):
         # scatter_add plutôt que bincount, qui synchronise pour lire le maximum.
         slot_counts = flat_selected.new_zeros(self.total_slots).scatter_add_(
             0, flat_selected, torch.ones_like(flat_selected))
+        if moe_triton_ready(tokens, flat_selected.numel()) and self._plain_experts():
+            # Décodage sur CUDA : chaque créneau lit les poids de son expert, sans synchronisation.
+            routed = routed_experts(tokens, self.experts, selected, weights, self.n_experts)
+            return self._finish(x, flat, indices, mixed + routed.to(mixed.dtype), slot_counts, flat_selected,
+                                probs, scores, entropy, auxiliary)
         order = flat_selected.argsort(stable=True)
         flat_weights = weights.reshape(-1)
         if self._grouped_gemm_ready(tokens):
