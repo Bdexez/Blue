@@ -363,7 +363,10 @@ def memory_recurrence(q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, m
     """
     def prepared(value):
         return None if value is None else value.contiguous()
-    return _MemoryRecurrence.apply(
-        prepared(q), prepared(v), prepared(vp), prepared(addr), prepared(gate), prepared(decay), prepared(mask),
-        s_scale.reshape(()).contiguous(), prepared(init), prepared(pinit), prepared(mem0), prepared(p0),
-        heads, rms_eps)
+    # Triton lance sur le GPU courant : celui des tenseurs (--device cuda:1) doit l'être. Autograd règle
+    # déjà le GPU de ses fils pour la passe arrière.
+    with torch.cuda.device(v.device):
+        return _MemoryRecurrence.apply(
+            prepared(q), prepared(v), prepared(vp), prepared(addr), prepared(gate), prepared(decay), prepared(mask),
+            s_scale.reshape(()).contiguous(), prepared(init), prepared(pinit), prepared(mem0), prepared(p0),
+            heads, rms_eps)

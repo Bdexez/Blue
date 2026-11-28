@@ -93,4 +93,7 @@ class _StableRMSNorm(torch.autograd.Function):
 
 def stable_rms_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
     """x / sqrt(mean(x²) + eps) en FP32 [..., D], sans débordement pour toute entrée finie."""
-    return _StableRMSNorm.apply(x, float(eps))
+    # Triton lance sur le GPU courant : celui des tenseurs (--device cuda:1) doit l'être. Autograd règle
+    # déjà le GPU de ses fils pour la passe arrière.
+    with torch.cuda.device(x.device):
+        return _StableRMSNorm.apply(x, float(eps))

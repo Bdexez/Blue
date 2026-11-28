@@ -117,4 +117,7 @@ def sinkhorn_forward(logits: torch.Tensor, iterations: int) -> torch.Tensor:
     """Matrices doublement stochastiques [..., N, N] en FP32 (différentiables)."""
     n = logits.size(-1)
     flat = logits.float().contiguous().view(-1, n, n)
-    return _Sinkhorn.apply(flat, iterations).view(logits.shape)
+    # Triton lance sur le GPU courant : celui des tenseurs (--device cuda:1) doit l'être. Autograd règle
+    # déjà le GPU de ses fils pour la passe arrière.
+    with torch.cuda.device(flat.device):
+        return _Sinkhorn.apply(flat, iterations).view(logits.shape)

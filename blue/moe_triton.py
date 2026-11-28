@@ -101,6 +101,12 @@ def _pointer_table(weights, device):
 
 def routed_experts(tokens, experts, selected, weights, n_experts):
     """Somme pondérée des experts choisis [T, D] ; ``selected`` et ``weights`` [T, top_k]."""
+    # Triton lance sur le GPU courant : celui des tenseurs (--device cuda:1) doit l'être.
+    with torch.cuda.device(tokens.device):
+        return _routed_experts(tokens, experts, selected, weights, n_experts)
+
+
+def _routed_experts(tokens, experts, selected, weights, n_experts):
     count, dim = tokens.shape
     top_k = selected.size(1)
     hidden = experts[0].down.in_features

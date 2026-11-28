@@ -238,7 +238,10 @@ def ttt_recurrence(k_ext, q_ext, offset, eta, alpha, mask, gamma_sq, init, ancho
     ``offset`` [BH, T, K], ``eta`` et ``alpha`` (ou None) [BH, T], ``mask`` (ou None) [BH, T] en uint8,
     ``gamma_sq`` [H, K], ``init`` et ``anchor`` (ou None) [BH, K+1, K], tous en FP32.
     """
-    return _TTTRecurrence.apply(
-        k_ext.contiguous(), q_ext.contiguous(), offset.contiguous(), eta.contiguous(),
-        None if alpha is None else alpha.contiguous(), None if mask is None else mask.contiguous(),
-        gamma_sq.contiguous(), init.contiguous(), None if anchor is None else anchor.contiguous(), heads, eps)
+    # Triton lance sur le GPU courant : celui des tenseurs (--device cuda:1) doit l'être. Autograd règle
+    # déjà le GPU de ses fils pour la passe arrière.
+    with torch.cuda.device(k_ext.device):
+        return _TTTRecurrence.apply(
+            k_ext.contiguous(), q_ext.contiguous(), offset.contiguous(), eta.contiguous(),
+            None if alpha is None else alpha.contiguous(), None if mask is None else mask.contiguous(),
+            gamma_sq.contiguous(), init.contiguous(), None if anchor is None else anchor.contiguous(), heads, eps)
