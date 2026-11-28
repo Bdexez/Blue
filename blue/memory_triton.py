@@ -15,6 +15,7 @@ La passe arrière parcourt les pas à rebours depuis les états conservés par l
 """
 
 import torch
+from torch.autograd.function import once_differentiable
 
 try:
     import triton
@@ -323,6 +324,7 @@ class _MemoryRecurrence(torch.autograd.Function):
         return out, mem
 
     @staticmethod
+    @once_differentiable  # Noyaux non différentiables : dérivée seconde refusée, pas fausse.
     def backward(ctx, d_out, d_mem):
         q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem0, p0, mem_hist, p_hist = ctx.saved_tensors
         batch, steps, dim = v.shape

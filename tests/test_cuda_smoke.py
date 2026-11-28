@@ -316,3 +316,27 @@ class StableNormCudaTests(unittest.TestCase):
                     torch.testing.assert_close(value.double(), exact, rtol=1e-5, atol=1e-6)
                     torch.testing.assert_close(grad.double(), exact_grad, rtol=0.0,
                                                atol=1e-5 * exact_grad.abs().max().item())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonSecondOrderTests(unittest.TestCase):
+    def test_second_order_gradients_are_refused(self):
+        # Les passes arrière Triton ne sont pas différentiables : une dérivée seconde doit échouer
+        # au lieu de traiter silencieusement leurs gradients comme des constantes.
+        from blue.hyper_connections import sinkhorn_knopp
+        from blue.memory import EpisodicMemoryBank
+        from blue.modules import RMSNorm
+        from blue.ttt import TTTLinear
+        valid = torch.ones(2, 5, dtype=torch.bool, device="cuda")
+        layers = (
+            lambda x: TTTLinear(16, 4, 2, norm_cls=RMSNorm).cuda()(x, valid)[0],
+            lambda x: EpisodicMemoryBank(16, 3, 2).cuda()(x, valid)[0],
+            lambda x: sinkhorn_knopp(x.view(2, 5, 4, 4)),
+            lambda x: RMSNorm(16 * 1100, stable=True).cuda()(x.repeat(1, 1, 1100)),  # Chemin Triton (grand tenseur).
+        )
+        for index, layer in enumerate(layers):
+            with self.subTest(index):
+                x = torch.randn(2, 5, 16, device="cuda", requires_grad=True)
+                (grad,) = torch.autograd.grad(layer(x).square().sum(), x, create_graph=True)
+                with self.assertRaises(RuntimeError):
+                    grad.sum().backward()

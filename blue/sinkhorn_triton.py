@@ -12,6 +12,7 @@ Dérivée d'une demi-itération y = x - logsumexp(x) : dx = dy - exp(y) · somme
 """
 
 import torch
+from torch.autograd.function import once_differentiable
 
 try:
     import triton
@@ -100,6 +101,7 @@ class _Sinkhorn(torch.autograd.Function):
         return out
 
     @staticmethod
+    @once_differentiable  # Noyaux non différentiables : dérivée seconde refusée, pas fausse.
     def backward(ctx, grad):
         flat, out = ctx.saved_tensors
         dx = torch.empty_like(flat)

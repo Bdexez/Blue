@@ -10,6 +10,7 @@ y = s · r = x / sqrt(mean(x²) + eps), et dx = (r / m) · (dy - y · mean(y · 
 """
 
 import torch
+from torch.autograd.function import once_differentiable
 
 try:
     import triton
@@ -78,6 +79,7 @@ class _StableRMSNorm(torch.autograd.Function):
         return out.view(x.shape)
 
     @staticmethod
+    @once_differentiable  # Noyaux non différentiables : dérivée seconde refusée, pas fausse.
     def backward(ctx, grad):
         flat, scale, rstd = ctx.saved_tensors
         dim = flat.size(-1)

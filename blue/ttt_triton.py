@@ -12,6 +12,7 @@ l'ordre des sommes en FP32.
 """
 
 import torch
+from torch.autograd.function import once_differentiable
 
 try:
     import triton
@@ -207,6 +208,7 @@ class _TTTRecurrence(torch.autograd.Function):
         return out, final
 
     @staticmethod
+    @once_differentiable  # Noyaux non différentiables : dérivée seconde refusée, pas fausse.
     def backward(ctx, d_out, d_final):
         k_ext, q_ext, offset, eta, alpha, mask, gamma_sq, init, anchor, states = ctx.saved_tensors
         bh, t, state_dim = offset.shape
