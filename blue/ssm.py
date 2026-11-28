@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .ssm_triton import delta_recurrence, triton_ready
+
 
 class GatedDeltaNet(nn.Module):
     """Mémoire associative récurrente par règle Delta à décroissance sélective.
@@ -41,6 +43,8 @@ class GatedDeltaNet(nn.Module):
         self.d_skip = nn.Parameter(torch.zeros(1, 1, n_heads, self.value_dim)) if d_skip else None
         self.out_norm = norm_cls(self.value_dim, norm_eps)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        # Sur CUDA, récurrence en noyaux Triton ; False garde les algorithmes PyTorch (blocs WY ou pas à pas).
+        self.use_triton = True
         self.reset_gate_biases()
 
     def reset_gate_biases(self):
@@ -68,6 +72,20 @@ class GatedDeltaNet(nn.Module):
             o_t = torch.einsum("bhkv,bhk->bhv", S, q_t)
             outputs.append(torch.where(valid_t.view(b, 1, 1), o_t, torch.zeros_like(o_t)))
         return torch.stack(outputs, dim=1), S
+
+    def _recurrence_triton(self, q_f, k_f, v_f, decay_logits, beta_logits, valid, S):
+        b, t, h, k_dim = q_f.shape
+
+        def per_head(values):
+            # [B, T, H, ...] -> [BH, T, ...] : une suite de pas par couple (exemple, tête).
+            return values.transpose(1, 2).flatten(0, 1)
+
+        out, S = delta_recurrence(
+            per_head(q_f), per_head(k_f), per_head(v_f), per_head(torch.sigmoid(decay_logits.float())),
+            per_head(torch.sigmoid(beta_logits.float())), per_head(valid[:, :, None].expand(b, t, h)).to(torch.uint8),
+            S.flatten(0, 1))
+        return (out.view(b, h, t, self.value_dim).transpose(1, 2),
+                S.view(b, h, k_dim, self.value_dim))
 
     def _recurrence_chunkwise_wy(self, q_f, k_f, v_f, decay_logits, beta_logits, valid, S):
         b, t, h, k_dim = q_f.shape
@@ -156,7 +174,9 @@ class GatedDeltaNet(nn.Module):
             else:
                 S = state.float()
             chunkwise = (t > 1 and self.chunk_size > 1) if use_chunkwise is None else use_chunkwise
-            if chunkwise:
+            if triton_ready(x) and self.use_triton and use_chunkwise is None:
+                out, S = self._recurrence_triton(q_f, k_f, v_f, decay_logits, beta_logits, valid, S)
+            elif chunkwise:
                 out, S = self._recurrence_chunkwise_wy(q_f, k_f, v_f, decay_logits, beta_logits, valid, S)
             else:
                 out, S = self._recurrence_sequential(q_f, k_f, v_f, decay_logits, beta_logits, valid, S)

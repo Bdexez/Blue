@@ -326,6 +326,7 @@ class TritonSecondOrderTests(unittest.TestCase):
         from blue.hyper_connections import sinkhorn_knopp
         from blue.memory import EpisodicMemoryBank
         from blue.modules import RMSNorm
+        from blue.ssm import GatedDeltaNet
         from blue.ttt import TTTLinear
         valid = torch.ones(2, 5, dtype=torch.bool, device="cuda")
         layers = (
@@ -333,6 +334,7 @@ class TritonSecondOrderTests(unittest.TestCase):
             lambda x: EpisodicMemoryBank(16, 3, 2).cuda()(x, valid)[0],
             lambda x: sinkhorn_knopp(x.view(2, 5, 4, 4)),
             lambda x: RMSNorm(16 * 1100, stable=True).cuda()(x.repeat(1, 1, 1100)),  # Chemin Triton (grand tenseur).
+            lambda x: GatedDeltaNet(16, 4, 2, norm_cls=RMSNorm).cuda()(x, valid)[0],
         )
         for index, layer in enumerate(layers):
             with self.subTest(index):
@@ -428,3 +430,59 @@ class GroupedMuonTests(unittest.TestCase):
         for (name, left), right in zip(model.named_parameters(), twin.parameters()):
             torch.testing.assert_close(left, right, rtol=rtol, atol=atol, msg=name)
         self.assertEqual(grouped.state_dict()["state"].keys(), looped.state_dict()["state"].keys())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonDeltaNetTests(unittest.TestCase):
+    """La récurrence Gated DeltaNet en noyaux Triton reproduit les algorithmes PyTorch."""
+
+    @staticmethod
+    def _run(layer, x, valid, state, use_triton):
+        layer.use_triton = use_triton
+        layer.zero_grad(set_to_none=True)
+        x = x.detach().clone().requires_grad_(True)
+        state = None if state is None else state.detach().clone().requires_grad_(True)
+        out, final = layer(x, valid, state)
+        weights = torch.linspace(-1.0, 1.0, out.numel(), device=out.device).view_as(out)
+        state_weights = torch.linspace(-1.0, 1.0, final.numel(), device=out.device).view_as(final)
+        ((out * weights).sum() + 0.3 * (final * state_weights).sum()).backward()
+        grads = {name: p.grad for name, p in layer.named_parameters() if p.grad is not None}
+        grads["x"] = x.grad
+        if state is not None:
+            grads["state"] = state.grad
+        return out, final, grads
+
+    def test_triton_recurrence_matches_pytorch(self):
+        from blue.modules import RMSNorm
+        from blue.ssm import GatedDeltaNet
+        from blue.ssm_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Pas unique (décodage), plusieurs tranches de reprise (150 > 64), masques, état fourni, K quelconque.
+        for state_dim, heads, d_model, skip in ((16, 4, 64, False), (5, 3, 48, True)):
+            layer = GatedDeltaNet(d_model, state_dim, heads, norm_cls=RMSNorm, d_skip=skip).cuda()
+            with torch.no_grad():
+                for parameter in layer.parameters():
+                    parameter.add_(torch.randn_like(parameter) * 0.05)
+            for steps in (1, 37, 150):
+                for masked in (False, True):
+                    for with_state in (False, True):
+                        with self.subTest(state_dim=state_dim, steps=steps, masked=masked, with_state=with_state):
+                            x = torch.randn(3, steps, d_model, device="cuda")
+                            valid = torch.ones(3, steps, dtype=torch.bool, device="cuda")
+                            if masked and steps > 4:
+                                valid[0, :3] = False
+                                valid[2, steps // 2:] = False
+                            state = None
+                            if with_state:
+                                state = torch.randn(3, heads, state_dim, d_model // heads, device="cuda") * 0.3
+                            reference = self._run(layer, x, valid, state, False)
+                            fused = self._run(layer, x, valid, state, True)
+                            for value, expected in zip(fused[:2], reference[:2]):
+                                torch.testing.assert_close(value, expected, rtol=0.0,
+                                                           atol=1e-5 * expected.abs().max().item())
+                            self.assertEqual(set(fused[2]), set(reference[2]))
+                            for name, grad in reference[2].items():
+                                torch.testing.assert_close(fused[2][name], grad, rtol=0.0,
+                                                           atol=1e-4 * grad.abs().max().item(), msg=name)
