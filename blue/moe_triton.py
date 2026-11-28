@@ -5,7 +5,8 @@ expert lit les effectifs de chaque expert sur l'hôte (une synchronisation par c
 lance une vingtaine de petits noyaux ; empiler les poids des experts pour un calcul groupé
 coûterait plus qu'il ne rapporte. Ici, une table des adresses des poids de chaque expert
 permet à chaque créneau de lire directement les poids de son expert : un noyau calcule
-silu(porte) · montée, un second la descente pondérée. Inférence seulement (sans gradient).
+silu(porte) · montée (avec le terme de Tchebychev des experts KAN), un second la descente
+pondérée. Inférence seulement (sans gradient).
 """
 
 import torch
@@ -29,8 +30,8 @@ def triton_ready(tokens: torch.Tensor, slots: int) -> bool:
 if triton is not None:
 
     @triton.jit
-    def _expert_up_kernel(x_ptr, expert_ptr, table_ptr, act_ptr, D, H, TOP_K, N_EXPERTS,
-                          BH: tl.constexpr, BD: tl.constexpr):
+    def _expert_up_kernel(x_ptr, expert_ptr, table_ptr, coeff_table_ptr, act_ptr, D, H, TOP_K, N_EXPERTS, KAN_DEGREE,
+                          BH: tl.constexpr, BD: tl.constexpr, KAN: tl.constexpr):
         slot = tl.program_id(0).to(tl.int64)
         hidden = tl.program_id(1) * BH + tl.arange(0, BH)
         hmask = hidden < H
@@ -49,8 +50,19 @@ if triton is not None:
                 w_up = tl.load(weights + (H + hidden[:, None]) * D + cols[None, :], mask=block, other=0.0)
                 gate += tl.sum(w_gate.to(tl.float32) * x[None, :], axis=1)
                 up += tl.sum(w_up.to(tl.float32) * x[None, :], axis=1)
-        activation = gate / (1.0 + tl.exp(-gate)) * up
-        tl.store(act_ptr + slot * H + hidden, activation, mask=hmask)
+        activation = gate / (1.0 + tl.exp(-gate))
+        if KAN:
+            # Terme de Tchebychev de SwiGLU : somme des T_k(tanh(porte)) * c_k, k = 2..degré.
+            chebyshev = tl.zeros((BH,), dtype=tl.float32)
+            if expert < N_EXPERTS:
+                coefficients = tl.load(coeff_table_ptr + expert).to(tl.pointer_type(x_ptr.dtype.element_ty))
+                z = 2.0 / (1.0 + tl.exp(-2.0 * gate)) - 1.0
+                previous, current = tl.full((BH,), 1.0, tl.float32), z
+                for order in range(KAN_DEGREE - 1):
+                    previous, current = current, 2.0 * z * current - previous
+                    chebyshev += current * tl.load(coefficients + order * H + hidden, mask=hmask, other=0.0).to(tl.float32)
+            activation += chebyshev
+        tl.store(act_ptr + slot * H + hidden, activation * up, mask=hmask)
 
     @triton.jit
     def _expert_down_kernel(act_ptr, expert_ptr, weight_ptr, table_ptr, out_ptr, D, H, N_EXPERTS,
@@ -95,13 +107,17 @@ def routed_experts(tokens, experts, selected, weights, n_experts):
     up_gate = [expert.up_gate.weight for expert in experts]
     down = [expert.down.weight for expert in experts]
     dtype = up_gate[0].dtype
+    kan_degree = experts[0].kan_degree if experts[0].kan_coeffs is not None else 0
+    up_table = _pointer_table(up_gate, tokens.device)
+    # Sans KAN, la table des coefficients n'est pas lue : celle des poids tient lieu d'argument.
+    coefficients = _pointer_table([expert.kan_coeffs for expert in experts], tokens.device) if kan_degree else up_table
     x = tokens.to(dtype).contiguous()
     slots = count * top_k
     flat_selected = selected.reshape(-1).contiguous()
     activation = torch.empty(slots, hidden, device=tokens.device, dtype=torch.float32)
     _expert_up_kernel[(slots, triton.cdiv(hidden, 32))](
-        x, flat_selected, _pointer_table(up_gate, tokens.device), activation, dim, hidden, top_k, n_experts,
-        BH=32, BD=128, num_warps=4)
+        x, flat_selected, up_table, coefficients, activation, dim, hidden, top_k,
+        n_experts, kan_degree, BH=32, BD=128, KAN=bool(kan_degree), num_warps=4)
     out = torch.empty(slots, dim, device=tokens.device, dtype=dtype)
     _expert_down_kernel[(slots, triton.cdiv(dim, 32))](
         activation, flat_selected, weights.reshape(-1).float().contiguous(), _pointer_table(down, tokens.device),

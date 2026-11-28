@@ -351,12 +351,18 @@ class TritonDecodeMoETests(unittest.TestCase):
         if triton is None:
             self.skipTest("Triton indisponible")
         # Experts nuls, top_k de 1 à 3, poids FP32 et BF16, un ou plusieurs tokens, positions masquées.
-        for top_k, n_null, dtype, tokens in ((2, 0, torch.float32, 1), (1, 2, torch.float32, 5),
-                                             (3, 2, torch.bfloat16, 7), (2, 1, torch.float32, 32)):
-            with self.subTest(top_k=top_k, n_null=n_null, dtype=dtype, tokens=tokens):
+        for top_k, n_null, dtype, tokens, kan in ((2, 0, torch.float32, 1, 0), (1, 2, torch.float32, 5, 0),
+                                                  (3, 2, torch.bfloat16, 7, 0), (2, 1, torch.float32, 32, 0),
+                                                  (2, 1, torch.float32, 3, 3), (2, 0, torch.bfloat16, 2, 4)):
+            with self.subTest(top_k=top_k, n_null=n_null, dtype=dtype, tokens=tokens, kan=kan):
                 torch.manual_seed(0)
                 config = replace(BlueConfig.preset("tiny"), top_k=top_k, moe_null_experts=n_null)
-                moe = modules.SparseMoE(config).cuda().to(dtype).eval()
+                moe = modules.SparseMoE(config)
+                if kan:  # Coefficients de Tchebychev non nuls, différents par expert.
+                    for expert in moe.experts:
+                        expert.enable_kan(kan)
+                        torch.nn.init.normal_(expert.kan_coeffs, std=0.3)
+                moe = moe.cuda().to(dtype).eval()
                 x = torch.randn(2, tokens, config.d_model, device="cuda", dtype=dtype)
                 valid = torch.ones(2, tokens, dtype=torch.bool, device="cuda")
                 valid[1, 0] = False

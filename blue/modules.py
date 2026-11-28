@@ -885,10 +885,13 @@ class SparseMoE(nn.Module):
                 self.routed_log_scale.zero_()
 
     def _plain_experts(self) -> bool:
-        """Experts SwiGLU sans KAN, DoRA ni quantification, poids contigus d'un même type."""
-        dtype = self.experts[0].up_gate.weight.dtype
-        return all(type(expert) is SwiGLU and expert.kan_coeffs is None
-                   and type(expert.up_gate) is nn.Linear and type(expert.down) is nn.Linear
+        """Experts SwiGLU (KAN de même degré admis) sans DoRA ni quantification, tenseurs contigus d'un même type."""
+        first = self.experts[0]
+        dtype, degree = first.up_gate.weight.dtype, first.kan_degree if first.kan_coeffs is not None else 0
+        return all(type(expert) is SwiGLU and type(expert.up_gate) is nn.Linear and type(expert.down) is nn.Linear
+                   and (expert.kan_coeffs is None if not degree else
+                        expert.kan_degree == degree and expert.kan_coeffs.dtype == dtype
+                        and expert.kan_coeffs.is_contiguous())
                    and expert.up_gate.weight.dtype == dtype and expert.down.weight.dtype == dtype
                    and expert.up_gate.weight.is_contiguous() and expert.down.weight.is_contiguous()
                    for expert in self.experts)
