@@ -168,6 +168,6 @@ Mesures faites sur le preset `small` (RTX 3060 Ti, Ryzen 6 cœurs) ; chaque pist
 .venv/bin/python tools/golden_outputs.py record --output runs/golden-after.pt    # après
 .venv/bin/python tools/golden_outputs.py compare runs/golden-before.pt runs/golden-after.pt --tolerance 1e-5
 .venv/bin/python tools/benchmark_hotpaths.py --device cpu --device cuda --output runs/hotpaths.json
-.venv/bin/python -m pytest -n 8 tests          # ou : python -m unittest discover -s tests
+.venv/bin/python -m pytest -n 8 --dist worksteal tests   # ou : python -m unittest discover -s tests
 ruff check blue tools tests
 ```

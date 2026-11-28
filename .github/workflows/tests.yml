@@ -33,7 +33,7 @@ jobs:
         # Les fichiers de test tournent en parallèle ; un thread intra-op par processus.
         env:
           OMP_NUM_THREADS: '1'
-        run: python -m pytest -n auto -q tests
+        run: python -m pytest -n auto --dist worksteal -q tests
       - name: Build the wheel
         run: python -m pip wheel --no-deps --wheel-dir dist .
       - name: Inspect all architecture presets without allocating weights

@@ -12,7 +12,7 @@ python3 -m venv .venv
 
 ```bash
 .venv/bin/ruff check blue tools tests
-OMP_NUM_THREADS=2 .venv/bin/python -m pytest -n auto -q tests   # ~2 min on 8+ cores; serial unittest takes >25 min
+OMP_NUM_THREADS=2 .venv/bin/python -m pytest -n auto --dist worksteal -q tests   # ~2 min on 8+ cores; serial unittest takes >25 min
 ```
 
 CUDA smoke tests in `tests/test_cuda_smoke.py` run only when a GPU is available. Keep large run outputs in the gitignored `runs/` directory: on many Linux systems `/tmp` is a RAM-backed tmpfs, and multi-gigabyte checkpoints there cause swapping and spurious failures of the multi-process tests.

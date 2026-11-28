@@ -172,7 +172,7 @@ python3 -m venv .venv
 .venv/bin/python -m blue verify --preset tiny
 
 # 7. Run all 135 test suites in parallel (dev tools: pip install -e '.[dev]'), then lint
-.venv/bin/python -m pytest -n auto tests      # serial alternative: python -m unittest discover -s tests
+.venv/bin/python -m pytest -n auto --dist worksteal tests   # serial alternative: python -m unittest discover -s tests
 .venv/bin/ruff check blue tools tests
 ```
 
