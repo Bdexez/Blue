@@ -180,7 +180,8 @@ if triton is not None:
 def _launch_sizes(state_dim):
     rows = triton.next_power_of_2(state_dim + 1)
     cols = triton.next_power_of_2(state_dim)
-    return rows, cols, 1 if rows * cols <= 1024 else 4
+    # Mesuré (T=1024) : 1 warp pour K=16 ; pour K=32 (titan), 2 warps (14.0 ms) battent 4 (16.1) et 8 (18.1).
+    return rows, cols, 1 if rows * cols <= 1024 else 2
 
 
 class _TTTRecurrence(torch.autograd.Function):
