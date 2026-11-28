@@ -516,20 +516,23 @@ class GroupedQueryAttention(nn.Module):
             _compiled_block_mask = torch.compile(create_block_mask)
         block_mask = _compiled_block_mask(mask_mod, B=x.size(0), H=None, Q_LEN=t, KV_LEN=seq_k + sinks,
                                           device=x.device)
-        gate = slope = None
+        rate = None
         if self.forgetting:
             with torch.autocast(device_type=x.device.type, enabled=False):
-                gate = torch.sigmoid(self.forget_proj(x).float()).transpose(1, 2).contiguous()  # [B, H, T]
-                slope = F.softplus(self.forget_slopes.float()).view(-1)  # [H]
-        if cap <= 0.0 and gate is None:
+                gate = torch.sigmoid(self.forget_proj(x).float()).transpose(1, 2)  # [B, H, T]
+                slope = F.softplus(self.forget_slopes.float()).view(1, -1, 1)
+                # Produit précalculé : une pente par tête capturée avec gradient recevrait une addition
+                # atomique par score (passe arrière 39 au lieu de 8 ms pour 2 048 tokens et 8 têtes).
+                rate = (gate * slope).contiguous()
+        if cap <= 0.0 and rate is None:
             return _FlexPlan(block_mask, None)
 
         def score_mod(score, b, h, q_index, k_index):
             if cap > 0.0:
                 score = cap * torch.tanh(score / cap)
-            if gate is not None:
+            if rate is not None:
                 distance = ((offset + q_index) - (start_pos + k_index - sinks)).clamp(min=0)
-                bias = gate[b, h, q_index] * slope[h] * torch.log1p(distance.to(torch.float32))
+                bias = rate[b, h, q_index] * torch.log1p(distance.to(torch.float32))
                 if sinks:
                     bias = torch.where(k_index < sinks, 0.0, bias)
                 score = score - bias
