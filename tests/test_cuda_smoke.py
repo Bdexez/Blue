@@ -383,6 +383,26 @@ class TritonDecodeMoETests(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class GroupedMuonTests(unittest.TestCase):
     def test_grouped_cuda_step_matches_the_parameter_loop(self):
+        from unittest import mock
+        import blue.optimizer as optimizer
+        # Regroupement exact en FP32 ; la précision BF16 des itérations est vérifiée à part.
+        with mock.patch.object(optimizer, "_ns_dtype", return_value=torch.float32):
+            self._compare_with_loop(rtol=1e-5, atol=1e-6)
+
+    def test_bf16_iterations_stay_close_to_fp32(self):
+        from blue.optimizer import newton_schulz_orthogonalize_batch
+        torch.manual_seed(0)
+        for shape in ((3, 64, 256), (2, 256, 64), (4, 48, 48)):
+            matrices = torch.randn(shape, device="cuda")
+            exact = newton_schulz_orthogonalize_batch(matrices)
+            low = newton_schulz_orthogonalize_batch(matrices, dtype=torch.bfloat16)
+            self.assertEqual(low.dtype, torch.float32)
+            # Écart relatif de la mise à jour : quelques pour cent, l'ordre de l'approximation quintique.
+            self.assertLess(((low - exact).norm() / exact.norm()).item(), 0.05)
+        zero = torch.zeros(2, 8, 16, device="cuda")
+        self.assertTrue(torch.equal(newton_schulz_orthogonalize_batch(zero, dtype=torch.bfloat16), zero))
+
+    def _compare_with_loop(self, *, rtol, atol):
         from blue.optimizer import MuonAdamW, build_optimizer
         torch.manual_seed(0)
         model = Blue(replace(BlueConfig.preset("tiny"), moe_null_experts=1)).cuda()
@@ -406,5 +426,5 @@ class GroupedMuonTests(unittest.TestCase):
             grouped.step()
             looped.step()
         for (name, left), right in zip(model.named_parameters(), twin.parameters()):
-            torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-6, msg=name)
+            torch.testing.assert_close(left, right, rtol=rtol, atol=atol, msg=name)
         self.assertEqual(grouped.state_dict()["state"].keys(), looped.state_dict()["state"].keys())
