@@ -57,6 +57,21 @@ class CudaSmokeTests(unittest.TestCase):
         for name, value in first.items():
             self.assertTrue(torch.equal(value, second[name]), name)
 
+    def test_verify_passes_with_every_hyper_option(self):
+        # Toutes les options du preset hyper ensemble (noyaux Triton de TTT, mémoire, DeltaNet, Sinkhorn,
+        # normalisation stable, MoE KAN), dans les dimensions du preset tiny.
+        import dataclasses
+        from blue.verifier import verify_architecture
+        hyper, tiny = BlueConfig.preset("hyper"), BlueConfig.preset("tiny")
+        size_words = ("d_model", "hidden_dim", "n_layers", "n_heads", "n_kv_heads", "vocab", "max_seq_len", "n_experts",
+                      "head_dim", "kv_lora_rank", "latent", "image_size", "patch", "rank", "slots", "state_dim", "heads",
+                      "query", "max_", "dim", "features", "channels", "size", "num_classes", "horizon", "frequencies",
+                      "layers")
+        sizes = {field.name: getattr(tiny, field.name) for field in dataclasses.fields(BlueConfig)
+                 if any(word in field.name for word in size_words)}
+        report = verify_architecture(replace(hyper, **sizes), device="cuda")
+        self.assertTrue(report["passed"], report["checks"])
+
     def test_verify_passes_with_residual_streams(self):
         # Gradients de hyper-connexions mathématiquement nuls (flux identiques) : du bruit d'arrondi
         # que l'ancien écart relatif par paramètre portait au-delà de 1 sur GPU (faux échec).
