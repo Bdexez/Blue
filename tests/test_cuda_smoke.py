@@ -378,3 +378,33 @@ class TritonDecodeMoETests(unittest.TestCase):
         x = torch.randn(1, 3, moe.router.in_features, device="cuda", requires_grad=True)
         with mock.patch.object(modules, "routed_experts", side_effect=AssertionError("chemin d'inférence")):
             moe(x, torch.ones(1, 3, dtype=torch.bool, device="cuda"))[0].sum().backward()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class GroupedMuonTests(unittest.TestCase):
+    def test_grouped_cuda_step_matches_the_parameter_loop(self):
+        from blue.optimizer import MuonAdamW, build_optimizer
+        torch.manual_seed(0)
+        model = Blue(replace(BlueConfig.preset("tiny"), moe_null_experts=1)).cuda()
+        twin = Blue(model.config).cuda()
+        twin.load_state_dict(model.state_dict())
+        grouped = build_optimizer(model, name="muon", lr=1e-2, weight_decay=0.1)
+        looped = build_optimizer(twin, name="muon", lr=1e-2, weight_decay=0.1)
+        def loop_step():  # Référence : boucle par paramètre.
+            with torch.no_grad():
+                for group in looped.param_groups:
+                    looped._step_loop(group)
+        looped.step = loop_step
+        self.assertIsInstance(grouped, MuonAdamW)
+        generator = torch.Generator(device="cuda").manual_seed(1)
+        for _ in range(3):
+            for left, right in zip(model.parameters(), twin.parameters()):
+                left.grad = torch.randn(left.shape, device="cuda", generator=generator)
+                right.grad = left.grad.clone()
+            # Un paramètre sans gradient est ignoré, comme dans la boucle.
+            next(model.parameters()).grad = next(twin.parameters()).grad = None
+            grouped.step()
+            looped.step()
+        for (name, left), right in zip(model.named_parameters(), twin.parameters()):
+            torch.testing.assert_close(left, right, rtol=1e-5, atol=1e-6, msg=name)
+        self.assertEqual(grouped.state_dict()["state"].keys(), looped.state_dict()["state"].keys())
