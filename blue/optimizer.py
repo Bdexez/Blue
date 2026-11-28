@@ -134,7 +134,11 @@ def build_optimizer(model, *, name: str = "adamw", lr: float, weight_decay: floa
             {"params": [p for p in trainable if id(p) not in temporal_ids], "lr_scale": 1.0},
             {"params": temporal_parameters, "lr_scale": 10.0},
         ]
-        return torch.optim.AdamW([g for g in groups if g["params"]], lr=lr, weight_decay=weight_decay)
+        # Version fusionnée (un noyau pour tous les paramètres) : pas d'optimiseur du preset small
+        # 10.9 -> 4.1 ms sur GPU, 103 -> 29 ms sur CPU. Un checkpoint restaure ses propres réglages.
+        fused = all(p.is_floating_point() and p.device.type in ("cpu", "cuda") for p in trainable)
+        return torch.optim.AdamW([g for g in groups if g["params"]], lr=lr, weight_decay=weight_decay,
+                                 fused=fused or None)
     # Muon orthogonalise des matrices de projection. Les gains, biais, embeddings,
     # positions, coefficients et autres tableaux 2D qui ne sont pas des poids
     # linéaires suivent AdamW : une mise à jour orthogonale de RMS fixe n'y a pas de sens.
