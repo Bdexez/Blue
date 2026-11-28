@@ -14,6 +14,7 @@ from .hyper_connections import ManifoldHyperConnection
 from .hyperbolic import poincare_exp0, poincare_pairwise_distance
 from .moe_triton import routed_experts, triton_ready as moe_triton_ready
 from .norm_triton import stable_rms_norm, triton_ready as stable_norm_triton_ready
+from .swiglu_triton import swiglu, triton_ready as swiglu_triton_ready
 from .sparse_attention import CompressedBlockSparseAttention
 from .ragged import map_valid_rows
 from .spectral import SpectralTemporalMixer
@@ -71,6 +72,12 @@ class RMSNorm(nn.Module):
         return normalized.to(x.dtype) * self.weight
 
 
+def _fused_swiglu(gate_up, kan_degree):
+    """Noyau Triton de SwiGLU : toujours pour KAN (388 contre 518 µs dès 16 lignes) ; sans KAN, à partir
+    d'un million d'activations, où le lancement Triton (environ 60 µs) devient négligeable."""
+    return swiglu_triton_ready(gate_up) and (kan_degree >= 2 or gate_up.numel() >= 2 * (1 << 20))
+
+
 class SwiGLU(nn.Module):
     def __init__(self, dim, hidden, *, kan_degree: int = 0):
         super().__init__()
@@ -97,7 +104,12 @@ class SwiGLU(nn.Module):
                 self.kan_coeffs.zero_()
 
     def forward(self, x):
-        gate, up = self.up_gate(x).chunk(2, dim=-1)
+        gate_up = self.up_gate(x)
+        degree = self.kan_degree if self.kan_coeffs is not None else 0
+        if _fused_swiglu(gate_up, degree):
+            # Activation (et terme de Tchebychev) en un noyau par passe, recalculée en arrière.
+            return self.down(swiglu(gate_up, self.kan_coeffs, degree))
+        gate, up = gate_up.chunk(2, dim=-1)
         act = F.silu(gate)
         if self.kan_coeffs is not None:
             with torch.autocast(device_type=x.device.type, enabled=False):
@@ -944,8 +956,13 @@ class SparseMoE(nn.Module):
         if self.n_null:
             up_gate += [up_gate[0].new_zeros(up_gate[0].shape)] * self.n_null
             down += [down[0].new_zeros(down[0].shape)] * self.n_null
-        gate, up = _GroupedLinear.apply(tokens[rows].to(dtype), offsets, *up_gate).chunk(2, dim=-1)
-        outputs = _GroupedLinear.apply(F.silu(gate) * up, offsets, *down)
+        gate_up = _GroupedLinear.apply(tokens[rows].to(dtype), offsets, *up_gate)
+        if _fused_swiglu(gate_up, 0):
+            activation = swiglu(gate_up)
+        else:
+            gate, up = gate_up.chunk(2, dim=-1)
+            activation = F.silu(gate) * up
+        outputs = _GroupedLinear.apply(activation, offsets, *down)
         contributions = outputs * weights.reshape(-1)[order, None].to(outputs.dtype)
         if self.n_null:
             routed = (flat_selected[order] < self.n_experts).unsqueeze(-1)

@@ -347,7 +347,7 @@ class TritonSecondOrderTests(unittest.TestCase):
         # au lieu de traiter silencieusement leurs gradients comme des constantes.
         from blue.hyper_connections import sinkhorn_knopp
         from blue.memory import EpisodicMemoryBank
-        from blue.modules import RMSNorm
+        from blue.modules import RMSNorm, SwiGLU
         from blue.ssm import GatedDeltaNet
         from blue.ttt import TTTLinear
         valid = torch.ones(2, 5, dtype=torch.bool, device="cuda")
@@ -357,6 +357,7 @@ class TritonSecondOrderTests(unittest.TestCase):
             lambda x: sinkhorn_knopp(x.view(2, 5, 4, 4)),
             lambda x: RMSNorm(16 * 1100, stable=True).cuda()(x.repeat(1, 1, 1100)),  # Chemin Triton (grand tenseur).
             lambda x: GatedDeltaNet(16, 4, 2, norm_cls=RMSNorm).cuda()(x, valid)[0],
+            lambda x: SwiGLU(16, 8, kan_degree=3).cuda()(x),
         )
         for index, layer in enumerate(layers):
             with self.subTest(index):
@@ -508,3 +509,37 @@ class TritonDeltaNetTests(unittest.TestCase):
                             for name, grad in reference[2].items():
                                 torch.testing.assert_close(fused[2][name], grad, rtol=0.0,
                                                            atol=1e-4 * grad.abs().max().item(), msg=name)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonSwiGLUTests(unittest.TestCase):
+    def test_fused_activation_matches_pytorch(self):
+        from unittest import mock
+        import blue.modules as modules
+        from blue.swiglu_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Sans KAN et avec des degrés KAN 2 à 5, en FP32 et BF16, formes quelconques.
+        for degree in (0, 2, 3, 5):
+            for dtype in (torch.float32, torch.bfloat16):
+                for shape in ((7, 64), (3, 5, 96)):
+                    with self.subTest(degree=degree, dtype=dtype, shape=shape):
+                        layer = modules.SwiGLU(shape[-1], 72, kan_degree=degree).cuda().to(dtype)
+                        if degree:
+                            torch.nn.init.normal_(layer.kan_coeffs, std=0.3)
+                        x = torch.randn(shape, device="cuda", dtype=dtype)
+                        direction = torch.randn(shape, device="cuda")
+                        results = []
+                        for fused in (True, False):
+                            layer.zero_grad(set_to_none=True)
+                            inputs = x.clone().requires_grad_()
+                            with mock.patch.object(modules, "_fused_swiglu", return_value=fused):
+                                output = layer(inputs)
+                            (output.float() * direction).sum().backward()
+                            results.append([output.float(), inputs.grad.float()]
+                                           + [parameter.grad.float() for parameter in layer.parameters()])
+                        tolerance = 1e-5 if dtype == torch.float32 else 3e-2
+                        for fused, reference in zip(*results):
+                            torch.testing.assert_close(fused, reference, rtol=0.0,
+                                                       atol=tolerance * reference.abs().max().item())
