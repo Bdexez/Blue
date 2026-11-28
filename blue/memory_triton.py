@@ -288,12 +288,240 @@ if triton is not None:
         tl.store(ds_ptr + b, ds_total)
 
 
+if triton is not None:
+
+    @triton.jit
+    def _mem_forward_reg_kernel(q_ptr, v_ptr, vp_ptr, addr_ptr, gate_ptr, decay_ptr, mask_ptr, s_ptr,
+                                init_ptr, pinit_ptr, mem_ptr, p_ptr, out_ptr, mem_hist_ptr, p_hist_ptr,
+                                T, M, D, H, DH, rms_eps, inv_sqrt_d,
+                                HAS_DECAY: tl.constexpr, HAS_MASK: tl.constexpr, SAVE: tl.constexpr,
+                                BM: tl.constexpr, BH: tl.constexpr, BD: tl.constexpr):
+        """Petites mémoires : état [M, H, Dh] en registres, toutes les têtes ensemble."""
+        b = tl.program_id(0).to(tl.int64)
+        slots = tl.arange(0, BM)
+        heads = tl.arange(0, BH)
+        dims = tl.arange(0, BD)
+        smask = slots < M
+        hd_mask = (heads < H)[:, None] & (dims < DH)[None, :]
+        block = smask[:, None, None] & hd_mask[None, :, :]
+        cols = heads[:, None] * DH + dims[None, :]  # [BH, BD] : colonne dans D
+        mem_off = slots[:, None, None] * D + cols[None, :, :]
+        p_off = slots[:, None, None] * 2 * D + cols[None, :, :]
+        mem = tl.load(mem_ptr + b * M * D + mem_off, mask=block, other=0.0)
+        pk = tl.load(p_ptr + b * M * 2 * D + p_off, mask=block, other=0.0)
+        pv = tl.load(p_ptr + b * M * 2 * D + D + p_off, mask=block, other=0.0)
+        start = mem
+        start_k = pk
+        start_v = pv
+        if HAS_DECAY:
+            start = tl.load(init_ptr + mem_off, mask=block, other=0.0)
+            start_k = tl.load(pinit_ptr + p_off, mask=block, other=0.0)
+            start_v = tl.load(pinit_ptr + D + p_off, mask=block, other=0.0)
+        s_scale = tl.load(s_ptr)
+        squares = tl.sum(tl.sum(mem * mem, axis=2), axis=1)
+        for t in range(T):
+            step = b * T + t
+            inv = 1.0 / tl.sqrt(squares / D + rms_eps)
+            key = pk * inv[:, None, None]
+            key = key / tl.maximum(tl.sqrt(tl.sum(key * key, axis=2)), 1e-6)[:, :, None]
+            query = tl.load(q_ptr + step * D + cols, mask=hd_mask, other=0.0)
+            scores = tl.where(smask[:, None], tl.sum(key * query[None, :, :], axis=2), -float("inf"))
+            weights = tl.exp(scores - tl.max(scores, axis=0)[None, :])
+            weights = weights / tl.sum(weights, axis=0)[None, :]
+            read = tl.sum((weights * inv[:, None])[:, :, None] * pv, axis=0)
+            tl.store(out_ptr + step * D + cols, read, mask=hd_mask)
+            written = tl.load(v_ptr + step * D + cols, mask=hd_mask, other=0.0)
+            gap = tl.where(hd_mask, written - read, 0.0)
+            distance = tl.sum(tl.sum(gap * gap, axis=1), axis=0)
+            surprise = tl.log(1.0 + tl.sqrt(tl.maximum(distance, 1e-12)) * inv_sqrt_d)
+            gate = tl.load(gate_ptr + step * M + slots, mask=smask, other=0.0)
+            eta = 1.0 / (1.0 + tl.exp(-(gate + s_scale * surprise)))
+            blend = (tl.load(addr_ptr + step * M + slots, mask=smask, other=0.0) * eta)[:, None, None]
+            base, base_k, base_v = mem, pk, pv
+            if HAS_DECAY:
+                decay = tl.load(decay_ptr + step * M + slots, mask=smask, other=0.0)[:, None, None]
+                base = start + decay * (mem - start)
+                base_k = start_k + decay * (pk - start_k)
+                base_v = start_v + decay * (pv - start_v)
+            proj_k = tl.load(vp_ptr + step * 2 * D + cols, mask=hd_mask, other=0.0)
+            proj_v = tl.load(vp_ptr + step * 2 * D + D + cols, mask=hd_mask, other=0.0)
+            new_mem = base + blend * (written[None, :, :] - base)
+            new_k = base_k + blend * (proj_k[None, :, :] - base_k)
+            new_v = base_v + blend * (proj_v[None, :, :] - base_v)
+            if HAS_MASK:
+                keep = tl.load(mask_ptr + step) != 0
+                new_mem = tl.where(keep, new_mem, mem)
+                new_k = tl.where(keep, new_k, pk)
+                new_v = tl.where(keep, new_v, pv)
+            mem = tl.where(block, new_mem, 0.0)
+            pk = tl.where(block, new_k, 0.0)
+            pv = tl.where(block, new_v, 0.0)
+            squares = tl.sum(tl.sum(mem * mem, axis=2), axis=1)
+            if SAVE:
+                tl.store(mem_hist_ptr + step * M * D + mem_off, mem, mask=block)
+                tl.store(p_hist_ptr + step * M * 2 * D + p_off, pk, mask=block)
+                tl.store(p_hist_ptr + step * M * 2 * D + D + p_off, pv, mask=block)
+        tl.store(mem_ptr + b * M * D + mem_off, mem, mask=block)
+
+    @triton.jit
+    def _mem_backward_reg_kernel(q_ptr, v_ptr, vp_ptr, addr_ptr, gate_ptr, decay_ptr, mask_ptr, s_ptr,
+                                 init_ptr, pinit_ptr, mem0_ptr, p0_ptr, mem_hist_ptr, p_hist_ptr,
+                                 dout_ptr, dmem_ptr, dp_ptr,
+                                 dq_ptr, dv_ptr, dvp_ptr, daddr_ptr, dgate_ptr, ddecay_ptr, ds_ptr, dinit_ptr,
+                                 dpinit_ptr, T, M, D, H, DH, rms_eps, inv_sqrt_d,
+                                 HAS_DECAY: tl.constexpr, HAS_MASK: tl.constexpr,
+                                 BM: tl.constexpr, BH: tl.constexpr, BD: tl.constexpr):
+        b = tl.program_id(0).to(tl.int64)
+        slots = tl.arange(0, BM)
+        heads = tl.arange(0, BH)
+        dims = tl.arange(0, BD)
+        smask = slots < M
+        hd_mask = (heads < H)[:, None] & (dims < DH)[None, :]
+        block = smask[:, None, None] & hd_mask[None, :, :]
+        cols = heads[:, None] * DH + dims[None, :]
+        mem_off = slots[:, None, None] * D + cols[None, :, :]
+        p_off = slots[:, None, None] * 2 * D + cols[None, :, :]
+        d_mem = tl.load(dmem_ptr + b * M * D + mem_off, mask=block, other=0.0)
+        d_pk = tl.load(dp_ptr + b * M * 2 * D + p_off, mask=block, other=0.0)
+        d_pv = tl.load(dp_ptr + b * M * 2 * D + D + p_off, mask=block, other=0.0)
+        start = d_mem
+        start_k = d_pk
+        start_v = d_pv
+        d_init = tl.zeros((BM, BH, BD), dtype=tl.float32)
+        d_init_k = tl.zeros((BM, BH, BD), dtype=tl.float32)
+        d_init_v = tl.zeros((BM, BH, BD), dtype=tl.float32)
+        if HAS_DECAY:
+            start = tl.load(init_ptr + mem_off, mask=block, other=0.0)
+            start_k = tl.load(pinit_ptr + p_off, mask=block, other=0.0)
+            start_v = tl.load(pinit_ptr + D + p_off, mask=block, other=0.0)
+        s_scale = tl.load(s_ptr)
+        ds_total = 0.0
+        for index in range(T):
+            t = T - 1 - index
+            step = b * T + t
+            if t > 0:
+                mem = tl.load(mem_hist_ptr + (step - 1) * M * D + mem_off, mask=block, other=0.0)
+                pk = tl.load(p_hist_ptr + (step - 1) * M * 2 * D + p_off, mask=block, other=0.0)
+                pv = tl.load(p_hist_ptr + (step - 1) * M * 2 * D + D + p_off, mask=block, other=0.0)
+            else:
+                mem = tl.load(mem0_ptr + b * M * D + mem_off, mask=block, other=0.0)
+                pk = tl.load(p0_ptr + b * M * 2 * D + p_off, mask=block, other=0.0)
+                pv = tl.load(p0_ptr + b * M * 2 * D + D + p_off, mask=block, other=0.0)
+            # Pas t refait depuis l'état précédent.
+            squares = tl.sum(tl.sum(mem * mem, axis=2), axis=1)
+            inv = 1.0 / tl.sqrt(squares / D + rms_eps)
+            unit = pk * inv[:, None, None]
+            length = tl.sqrt(tl.sum(unit * unit, axis=2))
+            clamped = tl.maximum(length, 1e-6)
+            key = unit / clamped[:, :, None]
+            query = tl.load(q_ptr + step * D + cols, mask=hd_mask, other=0.0)
+            scores = tl.where(smask[:, None], tl.sum(key * query[None, :, :], axis=2), -float("inf"))
+            weights = tl.exp(scores - tl.max(scores, axis=0)[None, :])
+            weights = weights / tl.sum(weights, axis=0)[None, :]
+            values = pv * inv[:, None, None]
+            read = tl.sum(weights[:, :, None] * values, axis=0)
+            written = tl.load(v_ptr + step * D + cols, mask=hd_mask, other=0.0)
+            gap = tl.where(hd_mask, written - read, 0.0)
+            distance = tl.sum(tl.sum(gap * gap, axis=1), axis=0)
+            norm = tl.sqrt(tl.maximum(distance, 1e-12))
+            surprise = tl.log(1.0 + norm * inv_sqrt_d)
+            gate = tl.load(gate_ptr + step * M + slots, mask=smask, other=0.0)
+            eta = 1.0 / (1.0 + tl.exp(-(gate + s_scale * surprise)))
+            addr = tl.load(addr_ptr + step * M + slots, mask=smask, other=0.0)
+            blend = addr * eta
+            if HAS_MASK:
+                active = tl.load(mask_ptr + step) != 0
+            else:
+                active = t >= 0  # Toujours vrai, sous forme de tenseur.
+            # 1. Mise à jour : X_t = lerp(base, cible, blend), base = lerp(init, X_{t-1}, decay).
+            base, base_k, base_v = mem, pk, pv
+            if HAS_DECAY:
+                decay = tl.load(decay_ptr + step * M + slots, mask=smask, other=0.0)
+                base = start + decay[:, None, None] * (mem - start)
+                base_k = start_k + decay[:, None, None] * (pk - start_k)
+                base_v = start_v + decay[:, None, None] * (pv - start_v)
+            proj_k = tl.load(vp_ptr + step * 2 * D + cols, mask=hd_mask, other=0.0)
+            proj_v = tl.load(vp_ptr + step * 2 * D + D + cols, mask=hd_mask, other=0.0)
+            d_blend = (tl.sum(tl.sum(tl.where(block, (written[None, :, :] - base) * d_mem, 0.0), axis=2), axis=1)
+                       + tl.sum(tl.sum(tl.where(block, (proj_k[None, :, :] - base_k) * d_pk, 0.0), axis=2), axis=1)
+                       + tl.sum(tl.sum(tl.where(block, (proj_v[None, :, :] - base_v) * d_pv, 0.0), axis=2), axis=1))
+            blend3 = blend[:, None, None]
+            d_written = tl.sum(tl.where(block, blend3 * d_mem, 0.0), axis=0)
+            tl.store(dvp_ptr + step * 2 * D + cols, tl.where(active, tl.sum(tl.where(block, blend3 * d_pk, 0.0), axis=0), 0.0),
+                     mask=hd_mask)
+            tl.store(dvp_ptr + step * 2 * D + D + cols,
+                     tl.where(active, tl.sum(tl.where(block, blend3 * d_pv, 0.0), axis=0), 0.0), mask=hd_mask)
+            d_base = (1.0 - blend3) * d_mem
+            d_base_k = (1.0 - blend3) * d_pk
+            d_base_v = (1.0 - blend3) * d_pv
+            prev_mem, prev_k, prev_v = d_base, d_base_k, d_base_v
+            if HAS_DECAY:
+                decay3 = decay[:, None, None]
+                d_decay = (tl.sum(tl.sum(tl.where(block, (mem - start) * d_base, 0.0), axis=2), axis=1)
+                           + tl.sum(tl.sum(tl.where(block, (pk - start_k) * d_base_k, 0.0), axis=2), axis=1)
+                           + tl.sum(tl.sum(tl.where(block, (pv - start_v) * d_base_v, 0.0), axis=2), axis=1))
+                tl.store(ddecay_ptr + step * M + slots, tl.where(active, d_decay, 0.0), mask=smask)
+                prev_mem, prev_k, prev_v = decay3 * d_base, decay3 * d_base_k, decay3 * d_base_v
+                d_init += tl.where(active, (1.0 - decay3) * d_base, 0.0)
+                d_init_k += tl.where(active, (1.0 - decay3) * d_base_k, 0.0)
+                d_init_v += tl.where(active, (1.0 - decay3) * d_base_v, 0.0)
+            d_mem = tl.where(active, prev_mem, d_mem)
+            d_pk = tl.where(active, prev_k, d_pk)
+            d_pv = tl.where(active, prev_v, d_pv)
+            d_blend = tl.where(active, d_blend, 0.0)
+            # 2. blend = addr * sigmoid(gate + s * surprise).
+            tl.store(daddr_ptr + step * M + slots, d_blend * eta, mask=smask)
+            d_pre = tl.where(smask, d_blend * addr * eta * (1.0 - eta), 0.0)
+            tl.store(dgate_ptr + step * M + slots, d_pre, mask=smask)
+            ds_total += tl.sum(d_pre, axis=0) * surprise
+            d_surprise = s_scale * tl.sum(d_pre, axis=0)
+            d_norm = d_surprise * inv_sqrt_d / (1.0 + norm * inv_sqrt_d)
+            d_gap = tl.where(distance > 1e-12, d_norm / norm, 0.0) * gap
+            # 3. Lecture.
+            d_read = tl.load(dout_ptr + step * D + cols, mask=hd_mask, other=0.0) - d_gap
+            tl.store(dv_ptr + step * D + cols, tl.where(active, d_written, 0.0) + d_gap, mask=hd_mask)
+            d_weights = tl.sum(values * d_read[None, :, :], axis=2)
+            d_values = weights[:, :, None] * d_read[None, :, :]
+            d_inv = tl.sum(tl.sum(tl.where(block, d_values * pv, 0.0), axis=2), axis=1)
+            d_scores = tl.where(smask[:, None], weights * (d_weights - tl.sum(weights * d_weights, axis=0)[None, :]), 0.0)
+            tl.store(dq_ptr + step * D + cols, tl.sum(d_scores[:, :, None] * key, axis=0), mask=hd_mask)
+            d_key = d_scores[:, :, None] * query[None, :, :]
+            d_unit = tl.where((length > 1e-6)[:, :, None],
+                              (d_key - key * tl.sum(key * d_key, axis=2)[:, :, None]) / clamped[:, :, None],
+                              d_key / clamped[:, :, None])
+            d_inv += tl.sum(tl.sum(tl.where(block, d_unit * pk, 0.0), axis=2), axis=1)
+            d_pk += tl.where(block, d_unit * inv[:, None, None], 0.0)
+            d_pv += tl.where(block, d_values * inv[:, None, None], 0.0)
+            # 4. inv = (mean(mem²) + eps)^(-1/2).
+            d_mem += tl.where(block, 2.0 * (-0.5 * d_inv * inv * inv * inv / D)[:, None, None] * mem, 0.0)
+        tl.store(dmem_ptr + b * M * D + mem_off, d_mem, mask=block)
+        tl.store(dp_ptr + b * M * 2 * D + p_off, d_pk, mask=block)
+        tl.store(dp_ptr + b * M * 2 * D + D + p_off, d_pv, mask=block)
+        if HAS_DECAY:
+            tl.store(dinit_ptr + b * M * D + mem_off, d_init, mask=block)
+            tl.store(dpinit_ptr + b * M * 2 * D + p_off, d_init_k, mask=block)
+            tl.store(dpinit_ptr + b * M * 2 * D + D + p_off, d_init_v, mask=block)
+        tl.store(ds_ptr + b, ds_total)
+
+
 def _launch_sizes(slots, head_dim):
     rows, cols = triton.next_power_of_2(slots), triton.next_power_of_2(head_dim)
     # Un seul programme par exemple : plus de warps raccourcissent chaque pas des grandes mémoires
     # (T=1024, D=768, M=32 : 180 ms avec 4 warps, 156 ms avec 8, 173 ms avec 16).
     size = rows * cols
     return rows, cols, 2 if size <= 512 else (4 if size <= 1024 else 8)
+
+
+def _register_heads(slots, heads, head_dim):
+    """Largeur (puissance de deux) des têtes si tout l'état tient en registres, sinon 0 (tête par tête)."""
+    width = triton.next_power_of_2(heads)
+    size = triton.next_power_of_2(slots) * width * triton.next_power_of_2(head_dim)
+    return width if size <= REGISTER_LIMIT else 0
+
+
+# Au-delà, l'état ne tient plus en registres : la version tête par tête devient aussi rapide
+# (M=16, D=512 : 11.7 contre 10.6 ms) puis meilleure. En deçà, 2.0 contre 6.5 ms (M=8, D=256).
+REGISTER_LIMIT = 4096
 
 
 class _MemoryRecurrence(torch.autograd.Function):
@@ -312,11 +540,16 @@ class _MemoryRecurrence(torch.autograd.Function):
         mem_hist = v.new_empty(batch, steps, slots, dim) if save else out
         p_hist = v.new_empty(batch, steps, slots, 2 * dim) if save else out
         has_decay, has_mask = decay is not None, mask is not None
-        _mem_forward_kernel[(batch,)](
-            q, v, vp, addr, gate, decay if has_decay else gate, mask if has_mask else gate, s_scale,
-            init if has_decay else mem0, pinit if has_decay else p0, mem, projection, out, mem_hist, p_hist,
-            steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5,
-            HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save, BM=rows, BD=cols, num_warps=warps)
+        args = (q, v, vp, addr, gate, decay if has_decay else gate, mask if has_mask else gate, s_scale,
+                init if has_decay else mem0, pinit if has_decay else p0, mem, projection, out, mem_hist, p_hist,
+                steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5)
+        width = _register_heads(slots, heads, head_dim)
+        if width:
+            _mem_forward_reg_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save, BM=rows,
+                                              BH=width, BD=cols, num_warps=8)
+        else:
+            _mem_forward_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save, BM=rows,
+                                          BD=cols, num_warps=warps)
         ctx.heads, ctx.rms_eps = heads, rms_eps
         ctx.has_decay, ctx.has_mask = has_decay, has_mask
         if save:
@@ -340,14 +573,19 @@ class _MemoryRecurrence(torch.autograd.Function):
         d_s = v.new_empty(batch)
         d_init = v.new_zeros(batch, slots, dim) if ctx.has_decay else None
         d_pinit = v.new_zeros(batch, slots, 2 * dim) if ctx.has_decay else None
-        _mem_backward_kernel[(batch,)](
-            q, v, vp, addr, gate, decay if ctx.has_decay else gate, mask if ctx.has_mask else gate, s_scale,
-            init if ctx.has_decay else mem0, pinit if ctx.has_decay else p0, mem0, p0, mem_hist, p_hist,
-            d_out, d_mem_work, d_p_work,
-            d_q, d_v, d_vp, d_addr, d_gate, d_decay if ctx.has_decay else d_gate, d_s,
-            d_init if ctx.has_decay else d_mem_work, d_pinit if ctx.has_decay else d_p_work,
-            steps, slots, dim, heads, dim // heads, ctx.rms_eps, dim ** -0.5,
-            HAS_DECAY=ctx.has_decay, HAS_MASK=ctx.has_mask, BM=rows, BD=cols, num_warps=warps)
+        args = (q, v, vp, addr, gate, decay if ctx.has_decay else gate, mask if ctx.has_mask else gate, s_scale,
+                init if ctx.has_decay else mem0, pinit if ctx.has_decay else p0, mem0, p0, mem_hist, p_hist,
+                d_out, d_mem_work, d_p_work,
+                d_q, d_v, d_vp, d_addr, d_gate, d_decay if ctx.has_decay else d_gate, d_s,
+                d_init if ctx.has_decay else d_mem_work, d_pinit if ctx.has_decay else d_p_work,
+                steps, slots, dim, heads, dim // heads, ctx.rms_eps, dim ** -0.5)
+        width = _register_heads(slots, heads, dim // heads)
+        if width:
+            _mem_backward_reg_kernel[(batch,)](*args, HAS_DECAY=ctx.has_decay, HAS_MASK=ctx.has_mask, BM=rows,
+                                               BH=width, BD=cols, num_warps=8)
+        else:
+            _mem_backward_kernel[(batch,)](*args, HAS_DECAY=ctx.has_decay, HAS_MASK=ctx.has_mask, BM=rows, BD=cols,
+                                           num_warps=warps)
         return (d_q, d_v, d_vp, d_addr, d_gate, d_decay, None, d_s.sum().view_as(s_scale),
                 None if d_init is None else d_init.sum(0), None if d_pinit is None else d_pinit.sum(0),
                 d_mem_work, d_p_work, None, None)

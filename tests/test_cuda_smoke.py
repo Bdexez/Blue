@@ -228,10 +228,17 @@ class TritonEpisodicMemoryTests(unittest.TestCase):
         return out, final, grads
 
     def test_triton_recurrence_matches_the_loop(self):
-        from blue.memory import EpisodicMemoryBank
-        from blue.memory_triton import triton
-        if triton is None:
+        from unittest import mock
+        import blue.memory_triton as memory_triton
+        if memory_triton.triton is None:
             self.skipTest("Triton indisponible")
+        # État en registres (petites mémoires), puis tête par tête en mémoire globale (grandes mémoires).
+        for limit in (memory_triton.REGISTER_LIMIT, 0):
+            with self.subTest(register_limit=limit), mock.patch.object(memory_triton, "REGISTER_LIMIT", limit):
+                self._compare_with_loop()
+
+    def _compare_with_loop(self):
+        from blue.memory import EpisodicMemoryBank
         torch.manual_seed(0)
         # Relaxation vers init_slots, positions masquées, mémoire fournie et tailles non puissances de deux.
         for decay in (False, True):
