@@ -264,8 +264,50 @@ class LayerCache:
     ttt_state: torch.Tensor | None = None
 
 
+try:
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+except ImportError:  # PyTorch sans FlexAttention : chemins denses uniquement.
+    create_block_mask = flex_attention = None
+
+# FlexAttention (noyaux Triton compilés par forme) remplace les scores [B, H, T, S] matérialisés par
+# le chemin manuel (écrêtage, oubli) ou par un masque dense (puits, fenêtre, clés invalides). Réservée
+# aux séquences d'au moins FLEX_MIN_LENGTH requêtes et clés : jamais au décodage, dont la longueur
+# des clés change à chaque token et imposerait une compilation par pas. Options hyper, 4 couches :
+# à 1 536 tokens, 297 contre 276 ms mais 641 contre 1 545 Mio ; à 2 048, 368 contre 381 ms et
+# 766 contre 2 428 Mio. Au-delà, la mémoire dense croît en T² et ne tient plus.
+USE_FLEX_ATTENTION = True
+FLEX_MIN_LENGTH = 2048
+_compiled_flex = _compiled_block_mask = None
+
+
+def _flex_ready(x, queries, keys, head_dim, dropout_p) -> bool:
+    """``head_dim`` : dimension des requêtes et clés effectivement comparées (moitié en attention différentielle)."""
+    return (USE_FLEX_ATTENTION and flex_attention is not None and x.is_cuda and dropout_p == 0.0
+            and queries >= FLEX_MIN_LENGTH and keys >= FLEX_MIN_LENGTH and head_dim >= 16 and head_dim % 16 == 0
+            and not torch.are_deterministic_algorithms_enabled()
+            and torch.cuda.get_device_capability(x.device) >= (8, 0))
+
+
+@dataclass
+class _FlexPlan:
+    block_mask: object
+    score_mod: object
+
+
+def _flex_attend(q, k, v, plan, enable_gqa):
+    global _compiled_flex
+    if _compiled_flex is None:
+        _compiled_flex = torch.compile(flex_attention)
+    dtype = q.dtype
+    with torch.cuda.device(q.device):
+        return _compiled_flex(q, k.to(dtype), v.to(dtype), score_mod=plan.score_mod, block_mask=plan.block_mask,
+                              enable_gqa=enable_gqa)
+
+
 def _sdpa(q, k, v, *, attn_mask=None, is_causal=False, dropout_p=0.0,
-          enable_gqa=False, softcap=0.0, forget_bias=None):
+          enable_gqa=False, softcap=0.0, forget_bias=None, flex=None):
+    if flex is not None:
+        return _flex_attend(q, k, v, flex, enable_gqa)
     if softcap <= 0.0 and forget_bias is None:
         return F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask, is_causal=is_causal,
@@ -453,6 +495,48 @@ class GroupedQueryAttention(nn.Module):
         if self.nsa is not None:
             self.nsa.reset_nsa_parameters()
 
+    def _flex_plan(self, x, key_valid, t, seq_k, offset, start_pos):
+        """Masque par blocs et modification des scores équivalents au masque dense et au biais d'oubli."""
+        sinks, window, causal, cap = self.attention_sinks, self.window, self.causal, self.attn_logit_softcap
+        # Puits en tête, toujours visibles : indexer la validité par k_index, sans indice négatif
+        # (k_index - sinks) que l'abaissement d'Inductor ne sait pas comparer.
+        valid_keys = F.pad(key_valid, (sinks, 0), value=True) if sinks else key_valid
+
+        def mask_mod(b, h, q_index, k_index):
+            key_pos, query_pos = start_pos + k_index - sinks, offset + q_index
+            allowed = valid_keys[b, k_index]
+            if causal:
+                allowed = allowed & (key_pos <= query_pos)
+            if window:
+                allowed = allowed & (key_pos > query_pos - window)
+            return (allowed | (k_index < sinks)) if sinks else allowed
+
+        global _compiled_block_mask
+        if _compiled_block_mask is None:
+            _compiled_block_mask = torch.compile(create_block_mask)
+        block_mask = _compiled_block_mask(mask_mod, B=x.size(0), H=None, Q_LEN=t, KV_LEN=seq_k + sinks,
+                                          device=x.device)
+        gate = slope = None
+        if self.forgetting:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                gate = torch.sigmoid(self.forget_proj(x).float()).transpose(1, 2).contiguous()  # [B, H, T]
+                slope = F.softplus(self.forget_slopes.float()).view(-1)  # [H]
+        if cap <= 0.0 and gate is None:
+            return _FlexPlan(block_mask, None)
+
+        def score_mod(score, b, h, q_index, k_index):
+            if cap > 0.0:
+                score = cap * torch.tanh(score / cap)
+            if gate is not None:
+                distance = ((offset + q_index) - (start_pos + k_index - sinks)).clamp(min=0)
+                bias = gate[b, h, q_index] * slope[h] * torch.log1p(distance.to(torch.float32))
+                if sinks:
+                    bias = torch.where(k_index < sinks, 0.0, bias)
+                score = score - bias
+            return score
+
+        return _FlexPlan(block_mask, score_mod)
+
     def _compute_differential_lambda(self, device, dtype):
         with torch.autocast(device_type=device.type, enabled=False):
             dot1 = (self.lambda_q1.float() * self.lambda_k1.float()).sum().clamp(-10.0, 10.0)
@@ -564,11 +648,16 @@ class GroupedQueryAttention(nn.Module):
         start_pos = 0 if cache is None else cache.start_pos
         # Les positions RoPE restent absolues après l'éviction des anciennes clés.
         inside_window = not self.window or offset + t - 1 - start_pos < self.window
-        mask, is_causal, forget_bias = None, False, None
+        mask, is_causal, forget_bias, flex = None, False, None, None
         # dense : indication calculée une fois par passe que toutes les clés sont valides.
         all_valid = bool(key_valid.all()) if dense is None else dense
-        if (self.attention_sinks == 0 and not self.forgetting and all_valid and inside_window
-                and (not self.causal or t == 1 or offset == 0)):
+        plain = (self.attention_sinks == 0 and not self.forgetting and all_valid and inside_window
+                 and (not self.causal or t == 1 or offset == 0))
+        if ((not plain or self.attn_logit_softcap > 0.0)
+                and _flex_ready(x, t, seq_k, self.head_dim // 2 if self.differential else self.head_dim,
+                                self.dropout if self.training else 0.0)):
+            flex = self._flex_plan(x, key_valid, t, seq_k, offset, start_pos)
+        elif plain:
             is_causal = self.causal and t > 1
         else:
             key_pos = torch.arange(start_pos, start_pos + seq_k, device=x.device)
@@ -610,8 +699,8 @@ class GroupedQueryAttention(nn.Module):
                     sk1, sk2 = self.sink_k.to(k1_all.dtype).expand(b, -1, -1, -1).chunk(2, dim=-1)
                     k1_all = torch.cat((sk1, k1_all), dim=-2)
                     k2_all = torch.cat((sk2, k2_all), dim=-2)
-                a1 = _sdpa(q1, k1_all, v_attn, attn_mask=mask, is_causal=is_causal, dropout_p=dropout_p, softcap=sc, forget_bias=forget_bias)
-                a2 = _sdpa(q2, k2_all, v_attn, attn_mask=mask, is_causal=is_causal, dropout_p=dropout_p, softcap=sc, forget_bias=forget_bias)
+                a1 = _sdpa(q1, k1_all, v_attn, attn_mask=mask, is_causal=is_causal, dropout_p=dropout_p, softcap=sc, forget_bias=forget_bias, flex=flex)
+                a2 = _sdpa(q2, k2_all, v_attn, attn_mask=mask, is_causal=is_causal, dropout_p=dropout_p, softcap=sc, forget_bias=forget_bias, flex=flex)
                 lam = self._compute_differential_lambda(x.device, a1.dtype)
                 y = self.sub_norm(a1 - lam * a2) * (1.0 - self.lambda_init)
             else:
@@ -620,7 +709,7 @@ class GroupedQueryAttention(nn.Module):
                 k_nsa_src, v_nsa_src, q_nsa_src = k_attn, v_attn[:, :, self.attention_sinks:] if self.sink_v is not None else v_attn, q
                 if self.sink_k is not None:
                     k_attn = torch.cat((self.sink_k.to(k_attn.dtype).expand(b, -1, -1, -1), k_attn), dim=-2)
-                y = _sdpa(q, k_attn, v_attn, attn_mask=mask, is_causal=is_causal, dropout_p=dropout_p, softcap=sc, forget_bias=forget_bias)
+                y = _sdpa(q, k_attn, v_attn, attn_mask=mask, is_causal=is_causal, dropout_p=dropout_p, softcap=sc, forget_bias=forget_bias, flex=flex)
         else:
             gqa = self.n_heads != self.n_kv_heads
             v_attn = cache_v
@@ -635,11 +724,11 @@ class GroupedQueryAttention(nn.Module):
                     k2_all = torch.cat((self.k_norm(sk2), k2_all), dim=-2)
                 a1 = _sdpa(
                     q1, k1_all, v_attn, attn_mask=mask, is_causal=is_causal,
-                    dropout_p=dropout_p, enable_gqa=gqa, softcap=sc, forget_bias=forget_bias,
+                    dropout_p=dropout_p, enable_gqa=gqa, softcap=sc, forget_bias=forget_bias, flex=flex,
                 )
                 a2 = _sdpa(
                     q2, k2_all, v_attn, attn_mask=mask, is_causal=is_causal,
-                    dropout_p=dropout_p, enable_gqa=gqa, softcap=sc, forget_bias=forget_bias,
+                    dropout_p=dropout_p, enable_gqa=gqa, softcap=sc, forget_bias=forget_bias, flex=flex,
                 )
                 lam = self._compute_differential_lambda(x.device, a1.dtype)
                 y = self.sub_norm(a1 - lam * a2) * (1.0 - self.lambda_init)
@@ -650,7 +739,7 @@ class GroupedQueryAttention(nn.Module):
                     k_attn = torch.cat((self.k_norm(self.sink_k.to(k_attn.dtype).expand(b, -1, -1, -1)), k_attn), dim=-2)
                 y = _sdpa(
                     q, k_attn, v_attn, attn_mask=mask, is_causal=is_causal,
-                    dropout_p=dropout_p, enable_gqa=gqa, softcap=sc, forget_bias=forget_bias,
+                    dropout_p=dropout_p, enable_gqa=gqa, softcap=sc, forget_bias=forget_bias, flex=flex,
                 )
         if self.nsa is not None:
             y = y + self.nsa(q_nsa_src, k_nsa_src, v_nsa_src, key_valid, offset=offset, start_pos=start_pos,

@@ -543,3 +543,51 @@ class TritonSwiGLUTests(unittest.TestCase):
                         for fused, reference in zip(*results):
                             torch.testing.assert_close(fused, reference, rtol=0.0,
                                                        atol=tolerance * reference.abs().max().item())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class FlexAttentionTests(unittest.TestCase):
+    def test_flex_attention_matches_the_dense_paths(self):
+        from unittest import mock
+        import dataclasses
+        import blue.modules as modules
+        if modules.flex_attention is None or torch.cuda.get_device_capability() < (8, 0):
+            self.skipTest("FlexAttention indisponible")
+        hyper, tiny = BlueConfig.preset("hyper"), BlueConfig.preset("tiny")
+        size_words = ("d_model", "hidden_dim", "n_layers", "n_heads", "n_kv_heads", "vocab", "max_seq_len", "n_experts",
+                      "head_dim", "kv_lora_rank", "latent", "image_size", "patch", "rank", "slots", "state_dim", "heads",
+                      "query", "max_", "dim", "features", "channels", "size", "num_classes", "horizon", "frequencies",
+                      "layers")
+        sizes = {field.name: getattr(tiny, field.name) for field in dataclasses.fields(BlueConfig)
+                 if any(word in field.name for word in size_words)}
+        # Écrêtage, oubli, puits, fenêtre, attention différentielle et MLA (têtes de 32, moitiés de 16) ;
+        # puis fenêtre seule sur le chemin SDPA à masque dense.
+        configurations = (replace(hyper, **{**sizes, "d_model": 128, "n_heads": 4, "n_kv_heads": 2,
+                                            "sliding_window": 64}),
+                          replace(tiny, sliding_window=48))
+        for config in configurations:
+            torch.manual_seed(0)
+            model = Blue(config).cuda()
+            batch = synthetic_batch(model.config, batch_size=2, device="cuda")
+            ids = torch.randint(4, 200, (2, 160), device="cuda")
+            mask = torch.ones_like(ids, dtype=torch.bool)
+            mask[1, -20:] = False
+            batch.update(input_ids=ids, labels=ids.clone(), attention_mask=mask)
+            results = []
+            for use in (True, False):
+                model.zero_grad(set_to_none=True)
+                with mock.patch.object(modules, "USE_FLEX_ATTENTION", use), \
+                        mock.patch.object(modules, "FLEX_MIN_LENGTH", 128):
+                    output = model(**batch)
+                    output.loss.backward()
+                results.append((output.logits.detach(),
+                                {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}))
+            (flex_logits, flex_grads), (dense_logits, dense_grads) = results
+            torch.testing.assert_close(flex_logits, dense_logits, rtol=1e-4, atol=1e-5)
+            self.assertEqual(set(flex_grads), set(dense_grads))
+            # Écarts rapportés à la norme de chaque gradient, avec un plancher à 1e-6 fois la norme globale
+            # (gradients d'hyper-connexions nuls tant que les flux sont identiques).
+            floor = 1e-6 * sum(grad.norm() ** 2 for grad in dense_grads.values()).sqrt().item()
+            for name, grad in dense_grads.items():
+                gap = (flex_grads[name] - grad).norm().item() / max(grad.norm().item(), floor)
+                self.assertLess(gap, 1e-3, name)
