@@ -58,8 +58,8 @@ class RMSNorm(nn.Module):
             # des GPU grand public devient plus lent que la mise à l'échelle.
             normalized = F.rms_norm(x.double(), x.shape[-1:], eps=self.eps)
         elif stable_norm_triton_ready(x, self.eps):
-            # Même mise à l'échelle par ligne, en un noyau par passe au lieu d'une dizaine.
-            normalized = stable_rms_norm(x, self.eps)
+            # Même mise à l'échelle par ligne, gain compris, en un noyau par passe au lieu d'une dizaine.
+            return stable_rms_norm(x, self.weight, self.eps)
         else:
             # Le facteur détaché s'élimine algébriquement ; il borne les carrés
             # sans modifier le gradient, même pour des activations très grandes.
