@@ -17,6 +17,34 @@ class RopeScalingTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_complex_rotation_matches_the_pairwise_formula(self):
+        def pairwise(rope, x, offset=0, shift=None):
+            if shift is None:
+                cos, sin = rope._phase_tables(offset, x.size(-2), x.device, x.dtype)
+            else:
+                positions = (torch.arange(offset, offset + x.size(-2))[None] - shift[:, None]).clamp_min(0)
+                cos, sin = rope._phase_tables(0, offset + x.size(-2), x.device, x.dtype)
+                cos, sin = cos[positions].unsqueeze(1), sin[positions].unsqueeze(1)
+            even, odd = x[..., 0::2], x[..., 1::2]
+            return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
+
+        generator = torch.Generator().manual_seed(3)
+        for scaling in ("none", "yarn"):
+            rope = RotaryEmbedding(16, 10000.0, scaling_type=scaling, scaling_factor=2.0)
+            full = torch.randn(2, 3, 7, 24, generator=generator)
+            # Tranche d'une tête (MLA) alignée par paires, et tranche impaire qui garde la formule par paires.
+            for x in (full[..., :16], full[..., 8:24], full[..., 1:17]):
+                for offset, shift in ((0, None), (5, None), (5, torch.tensor([0, 3]))):
+                    with self.subTest(scaling=scaling, start=x.storage_offset() % 24, offset=offset, shifted=shift is not None):
+                        torch.testing.assert_close(rope(x, offset, shift), pairwise(rope, x, offset, shift),
+                                                   rtol=1e-6, atol=1e-6)
+            x = full[..., :16].clone().requires_grad_()
+            direction = torch.randn(x.shape, generator=generator)
+            (grad,) = torch.autograd.grad((rope(x, 2) * direction).sum(), x)
+            reference_x = x.detach().clone().requires_grad_()
+            (reference,) = torch.autograd.grad((pairwise(rope, reference_x, 2) * direction).sum(), reference_x)
+            torch.testing.assert_close(grad, reference, rtol=1e-6, atol=1e-6)
+
     def test_config_validation(self):
         base = BlueConfig.preset("tiny")
         for bad in (

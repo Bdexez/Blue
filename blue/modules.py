@@ -145,7 +145,9 @@ class RotaryEmbedding(nn.Module):
                 phase = torch.outer(positions, self.inv_freq.to(device).float())
                 cos = (phase.cos() * self.mscale).to(dtype)
                 sin = (phase.sin() * self.mscale).to(dtype)
-            tables = self._tables = (self.inv_freq, (device, dtype), cos, sin)
+                # En FP32, la rotation s'applique aussi comme produit complexe par cos + i·sin.
+                rotation = torch.complex(cos, sin) if dtype == torch.float32 else None
+            tables = self._tables = (self.inv_freq, (device, dtype), cos, sin, rotation)
         return tables[2][offset:end], tables[3][offset:end]
 
     def __getstate__(self):
@@ -173,6 +175,21 @@ class RotaryEmbedding(nn.Module):
 
     def forward(self, x, offset=0, shift=None):
         # [B, H, T, D] ; phases calculées en fp32, même en précision mixte.
+        if x.dtype == torch.float32:
+            pairs = x.reshape(*x.shape[:-1], -1, 2)
+            if pairs.stride(-1) == 1 and pairs.storage_offset() % 2 == 0 and all(
+                    stride % 2 == 0 for stride in pairs.stride()[:-1]):
+                # Chaque paire (pair, impair) tourne comme un nombre complexe : un seul produit
+                # au lieu de six opérations élémentaires, d'un empilement et d'une copie.
+                if shift is None:
+                    self._phase_tables(offset, x.size(-2), x.device, x.dtype)
+                    rotation = self._tables[4][offset:offset + x.size(-2)]
+                else:
+                    positions = (torch.arange(offset, offset + x.size(-2), device=x.device)[None]
+                                 - shift[:, None]).clamp_min(0)
+                    self._phase_tables(0, offset + x.size(-2), x.device, x.dtype)
+                    rotation = self._tables[4][positions].unsqueeze(1)
+                return torch.view_as_real(torch.view_as_complex(pairs) * rotation).flatten(-2)
         if shift is None:
             cos, sin = self._phase_tables(offset, x.size(-2), x.device, x.dtype)
         else:
