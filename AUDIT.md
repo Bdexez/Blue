@@ -148,7 +148,7 @@ Mesures faites sur le preset `small` (RTX 3060 Ti, Ryzen 6 cœurs) ; chaque pist
 - **Mémoire épisodique** : le noyau Triton (5.4 ms sur le banc) traite la mémoire tête par tête en mémoire globale, avec un seul programme par exemple ; pour de petites mémoires, garder tout l'état en registres et traiter les têtes ensemble réduirait encore la latence de chaque pas. Sur CPU, tenir la projection à jour par interpolation ne supprime qu'environ 14 ms sur 66 (produit matriciel) en ajoutant des opérations élémentaires : non retenu.
 - **Gated DeltaNet** : désormais la branche récurrente la plus coûteuse du banc `small` + SSM/TTT/mémoire (environ 2.7 ms par couche, déjà calculée par blocs WY) ; un noyau fusionné du type flash-linear-attention serait la prochaine étape.
 - **Déquantification INT4 à chaque appel** : seule une multiplication matricielle sur poids 4 bits (noyau dédié) rendrait l'INT4 plus rapide que le FP32 sur CPU.
-- Gains mesurés inférieurs à 3 %, non retenus : têtes de classification et de prévision pendant le décodage (2 %), génération des lots synthétiques (au plus 3 %), mémoire épinglée pour les transferts (0 %).
+- Gains mesurés inférieurs à 3 %, non retenus : têtes de classification et de prévision pendant le décodage (2 %), génération des lots synthétiques (au plus 3 %), mémoire épinglée pour les transferts (0 %), division de l'usage des experts par un nombre d'itérations égal à 1 (moins de 1 %), indication `dense` transmise à TTT et à la mémoire pour éviter leur `bool(valid.all())` (1.7 % au décodage `small` + SSM/TTT/mémoire).
 
 ## Reproduire
 
