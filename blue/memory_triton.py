@@ -289,7 +289,10 @@ if triton is not None:
 
 def _launch_sizes(slots, head_dim):
     rows, cols = triton.next_power_of_2(slots), triton.next_power_of_2(head_dim)
-    return rows, cols, 1 if rows * cols <= 512 else 4
+    # Un seul programme par exemple : plus de warps raccourcissent chaque pas des grandes mémoires
+    # (T=1024, D=768, M=32 : 180 ms avec 4 warps, 156 ms avec 8, 173 ms avec 16).
+    size = rows * cols
+    return rows, cols, 2 if size <= 512 else (4 if size <= 1024 else 8)
 
 
 class _MemoryRecurrence(torch.autograd.Function):
