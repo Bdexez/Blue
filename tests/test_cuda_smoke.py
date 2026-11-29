@@ -591,3 +591,46 @@ class FlexAttentionTests(unittest.TestCase):
             for name, grad in dense_grads.items():
                 gap = (flex_grads[name] - grad).norm().item() / max(grad.norm().item(), floor)
                 self.assertLess(gap, 1e-3, name)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class DecodeGraphTests(unittest.TestCase):
+    def test_graphed_generation_matches_eager_generation(self):
+        from unittest import mock
+        import blue.modules as modules
+        captures = []
+        capture = modules.DecodeGraphs._capture
+
+        def counted(self, *args):
+            result = capture(self, *args)
+            captures.append(result != "eager")
+            return result
+
+        # Experts servis par le noyau de décodage (graphes), puis routage en profondeur (exécution normale).
+        for changes in ({}, {"depth_routing_capacity": 0.6}):
+            torch.manual_seed(0)
+            model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()
+            batch = synthetic_batch(model.config, batch_size=2, device="cuda")
+            prompt = torch.randint(4, 200, (2, 6), device="cuda")
+            context = dict(images=batch["images"], series=batch["series"])
+            for kwargs in (dict(temperature=0.0), dict(temperature=0.9), dict(temperature=0.0, beam_width=3)):
+                with self.subTest(changes=changes, **kwargs):
+                    outputs = []
+                    for use in (True, False):
+                        captures.clear()
+                        torch.manual_seed(3)
+                        with mock.patch.object(modules, "USE_DECODE_GRAPHS", use), \
+                                mock.patch.object(modules.DecodeGraphs, "_capture", counted):
+                            first = model.generate(prompt[:1] if "beam_width" in kwargs else prompt,
+                                                   max_new_tokens=8, eos_id=None, **kwargs,
+                                                   **({k: v[:1] for k, v in context.items()} if "beam_width" in kwargs
+                                                      else context))
+                            second = model.generate(prompt[:1], max_new_tokens=5, eos_id=None, temperature=0.0,
+                                                    images=context["images"][:1], series=context["series"][:1])
+                        outputs.append((first, second))
+                        if use and not changes:
+                            self.assertTrue(captures and all(captures))  # Graphes réellement capturés.
+                        if not use or changes:
+                            self.assertFalse(any(captures))
+                    self.assertTrue(torch.equal(outputs[0][0], outputs[1][0]))
+                    self.assertTrue(torch.equal(outputs[0][1], outputs[1][1]))

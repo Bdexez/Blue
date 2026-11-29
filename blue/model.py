@@ -1,5 +1,6 @@
 import dataclasses
 from dataclasses import dataclass
+import functools
 import math
 from typing import NamedTuple
 
@@ -9,6 +10,7 @@ from torch import distributed as dist
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from . import modules as blue_modules
 from .audio import AudioEncoder
 from .config import BlueConfig
 from .distributed_alignment import distributed_alignment_loss
@@ -106,6 +108,15 @@ def evidential_dirichlet_loss(logits: torch.Tensor, labels: torch.Tensor, kl_reg
         + ((alpha_tilde - 1.0) * (torch.digamma(alpha_tilde) - torch.digamma(strength_tilde))).sum(dim=-1)
     )
     return (bayes_risk + kl_reg * kl).mean()
+
+
+def _with_decode_graphs(method):
+    """Rejouer en CUDA graphs la seconde moitié des blocs pendant la génération sur GPU."""
+    @functools.wraps(method)
+    def wrapper(self, input_ids, *args, **kwargs):
+        with blue_modules.decode_graphs(blue_modules.USE_DECODE_GRAPHS and input_ids.is_cuda):
+            return method(self, input_ids, *args, **kwargs)
+    return wrapper
 
 
 class Blue(nn.Module):
@@ -1301,6 +1312,7 @@ class Blue(nn.Module):
         return select(cache)
 
     @torch.inference_mode()
+    @_with_decode_graphs
     def generate(self, input_ids, *, max_new_tokens=64, temperature=0.8, top_k=40,
                  top_p=0.95, min_p: float = 0.0, typical_p: float = 1.0,
                  eta_cutoff: float = 0.0, tfs_z: float = 1.0, top_a: float = 0.0,
