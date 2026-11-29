@@ -592,6 +592,24 @@ class FlexAttentionTests(unittest.TestCase):
                 gap = (flex_grads[name] - grad).norm().item() / max(grad.norm().item(), floor)
                 self.assertLess(gap, 1e-3, name)
 
+    def test_flex_attention_failure_falls_back_to_dense_attention(self):
+        from unittest import mock
+        import blue.modules as modules
+        if modules.flex_attention is None or torch.cuda.get_device_capability() < (8, 0):
+            self.skipTest("FlexAttention indisponible")
+        torch.manual_seed(0)
+        model = Blue(replace(BlueConfig.preset("tiny"), sliding_window=48)).cuda()
+        ids = torch.randint(4, 200, (2, 160), device="cuda")
+        with torch.no_grad(), mock.patch.object(modules, "USE_FLEX_ATTENTION", False):
+            dense = model(ids).logits
+        with mock.patch.object(modules, "FLEX_MIN_LENGTH", 128), \
+                mock.patch.object(modules, "USE_FLEX_ATTENTION", True), \
+                mock.patch.object(modules, "_compiled_flex", lambda *args, **kwargs: 1 / 0), \
+                self.assertWarns(RuntimeWarning), torch.no_grad():
+            fallback = model(ids).logits
+            self.assertFalse(modules.USE_FLEX_ATTENTION)  # Désactivée pour la suite du processus.
+        torch.testing.assert_close(fallback, dense)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class DecodeGraphTests(unittest.TestCase):
@@ -687,3 +705,4 @@ class DecodeGraphTests(unittest.TestCase):
         self.assertEqual(graphs.run(("segment",), segment, (x,), ())[0].tolist(), [2.0, 2.0, 2.0])
         self.assertEqual(graphs.run(("segment",), segment, (x + 1,), ())[0].tolist(), [4.0, 4.0, 4.0])
         self.assertFalse(torch.cuda.is_current_stream_capturing())
+

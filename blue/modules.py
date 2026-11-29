@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 from typing import NamedTuple
+import warnings
 
 import torch
 from torch import nn
@@ -296,14 +297,21 @@ class _FlexPlan:
     score_mod: object
 
 
+class _FlexFailure(RuntimeError):
+    """Échec de FlexAttention (compilation ou exécution) : l'attention reprend par les chemins denses."""
+
+
 def _flex_attend(q, k, v, plan, enable_gqa):
     global _compiled_flex
-    if _compiled_flex is None:
-        _compiled_flex = torch.compile(flex_attention)
-    dtype = q.dtype
-    with torch.cuda.device(q.device):
-        return _compiled_flex(q, k.to(dtype), v.to(dtype), score_mod=plan.score_mod, block_mask=plan.block_mask,
-                              enable_gqa=enable_gqa)
+    try:
+        if _compiled_flex is None:
+            _compiled_flex = torch.compile(flex_attention)
+        dtype = q.dtype
+        with torch.cuda.device(q.device):
+            return _compiled_flex(q, k.to(dtype), v.to(dtype), score_mod=plan.score_mod, block_mask=plan.block_mask,
+                                  enable_gqa=enable_gqa)
+    except Exception as exc:  # noqa: BLE001 - compilation à l'exécution : tout échec doit pouvoir être contourné.
+        raise _FlexFailure(str(exc)) from exc
 
 
 def _sdpa(q, k, v, *, attn_mask=None, is_causal=False, dropout_p=0.0,
@@ -562,10 +570,13 @@ class GroupedQueryAttention(nn.Module):
             return (allowed | (k_index < sinks)) if sinks else allowed
 
         global _compiled_block_mask
-        if _compiled_block_mask is None:
-            _compiled_block_mask = torch.compile(create_block_mask)
-        block_mask = _compiled_block_mask(mask_mod, B=x.size(0), H=None, Q_LEN=t, KV_LEN=seq_k + sinks,
-                                          device=x.device)
+        try:
+            if _compiled_block_mask is None:
+                _compiled_block_mask = torch.compile(create_block_mask)
+            block_mask = _compiled_block_mask(mask_mod, B=x.size(0), H=None, Q_LEN=t, KV_LEN=seq_k + sinks,
+                                              device=x.device)
+        except Exception as exc:  # noqa: BLE001 - voir _flex_attend.
+            raise _FlexFailure(str(exc)) from exc
         rate = None
         if self.forgetting:
             with torch.autocast(device_type=x.device.type, enabled=False):
@@ -596,8 +607,18 @@ class GroupedQueryAttention(nn.Module):
             dot2 = (self.lambda_q2.float() * self.lambda_k2.float()).sum().clamp(-10.0, 10.0)
             return (dot1.exp() - dot2.exp() + self.lambda_init).to(dtype)
 
-    def forward(self, x, valid, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
-                position_shift=None):
+    def forward(self, *args, **kwargs):
+        global USE_FLEX_ATTENTION
+        try:
+            return self._forward(*args, **kwargs)
+        except _FlexFailure as exc:
+            # Compilation ou exécution de FlexAttention impossible ici : chemins denses pour la suite.
+            USE_FLEX_ATTENTION = False
+            warnings.warn(f"FlexAttention indisponible, attention dense utilisée : {exc}", RuntimeWarning)
+            return self._forward(*args, **kwargs)
+
+    def _forward(self, x, valid, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
+                 position_shift=None):
         b, t, _ = x.shape
         v_first = q_first = None
 
