@@ -645,8 +645,12 @@ class DecodeGraphTests(unittest.TestCase):
         for steps in (1, 2):
             with self.subTest(latent_reasoning_steps=steps):
                 torch.manual_seed(0)
+                # Fenêtre de 8 tokens : 6 + 12 positions traversent le masque de fenêtre et l'éviction du cache
+                # du chemin rapide de l'attention.
                 model = Blue(replace(BlueConfig.preset("tiny"), ssm_state_dim=8, ttt_state_dim=8, memory_slots=4,
-                                     latent_reasoning_steps=steps)).cuda().eval()
+                                     latent_reasoning_steps=steps, sliding_window=8)).cuda().eval()
+                self.assertTrue(any(block.attn.window for block in model.blocks))
+                self.assertTrue(all(block.attn._plain_decode() for block in model.blocks))
                 batch = synthetic_batch(model.config, batch_size=2, device="cuda")
                 prompt = torch.randint(4, 200, (2, 6), device="cuda")
                 forced = torch.randint(4, 200, (2, 12), device="cuda")

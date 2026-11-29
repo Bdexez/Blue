@@ -497,6 +497,54 @@ class GroupedQueryAttention(nn.Module):
         if self.nsa is not None:
             self.nsa.reset_nsa_parameters()
 
+    def _plain_decode(self) -> bool:
+        """Attention à requêtes groupées sans option qui modifie le décodage d'un token (chemin rapide)."""
+        return (self.causal and self.kv_lora_rank == 0 and not self.differential and self.attention_sinks == 0
+                and not self.forgetting and self.nsa is None and self.head_gate_proj is None and self.head_mix is None
+                and self.v_out_down is None and self.qk_log_scale is None and self.pos_temp_alpha is None
+                and not self.value_residual and not self.qk_residual and self.attn_logit_softcap == 0.0
+                and type(self.rope) is RotaryEmbedding)
+
+    def _decode_project(self, x, positions, table):
+        """q, k, v d'un token en FP32 : projections, normes et RoPE à la position ``positions`` (tenseur).
+
+        Mêmes opérations que ``forward`` ; la rotation est lue dans ``table`` (cos + i·sin) par un indice
+        tenseur plutôt que par une tranche, pour pouvoir être rejouée en CUDA graph à chaque position.
+        """
+        b = x.size(0)
+        q = self.q(x).view(b, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        k, v = self.kv(x).view(b, 1, 2, self.n_kv_heads, self.head_dim).unbind(2)
+        rotation = table[positions]
+
+        def rotate(values):
+            pairs = values.reshape(*values.shape[:-1], -1, 2)
+            return torch.view_as_real(torch.view_as_complex(pairs) * rotation).flatten(-2)
+
+        return rotate(self.q_norm(q)), rotate(self.k_norm(k.transpose(1, 2))), v.transpose(1, 2)
+
+    def _decode_attend(self, q, k, v, valid, cache, offset, use_cache):
+        """Suite de ``forward`` pour un token sur le chemin rapide : cache, masque de fenêtre, SDPA, sortie."""
+        b = q.size(0)
+        cache_k = torch.cat((cache.key, k), -2)
+        cache_v = torch.cat((cache.value, v), -2)
+        key_valid = torch.cat((cache.valid, valid), -1)
+        seq_k = cache_k.size(-2)
+        start_pos = cache.start_pos
+        mask = None
+        if self.window and offset - start_pos >= self.window:
+            key_pos = torch.arange(start_pos, start_pos + seq_k, device=q.device)
+            query_pos = torch.arange(offset, offset + 1, device=q.device)
+            allowed = (key_pos[None, :] <= query_pos[:, None]) & (key_pos[None, :] > query_pos[:, None] - self.window)
+            mask = allowed[None, None, :, :] & key_valid[:, None, None, :]
+        y = _sdpa(q, cache_k, cache_v, attn_mask=mask, is_causal=False, dropout_p=0.0,
+                  enable_gqa=self.n_heads != self.n_kv_heads)
+        y = y.transpose(1, 2).contiguous().view(b, 1, -1)
+        if use_cache and self.window and seq_k > self.window - 1:
+            begin = seq_k - (self.window - 1)
+            cache_k, cache_v = cache_k[:, :, begin:].clone(), cache_v[:, :, begin:].clone()
+            key_valid = key_valid[:, begin:].clone()
+        return self.out(y) * valid.unsqueeze(-1), (cache_k, cache_v, key_valid, None, None)
+
     def _flex_plan(self, x, key_valid, t, seq_k, offset, start_pos):
         """Masque par blocs et modification des scores équivalents au masque dense et au biais d'oubli."""
         sinks, window, causal, cap = self.attention_sinks, self.window, self.causal, self.attn_logit_softcap
@@ -1574,16 +1622,29 @@ class DecoderBlock(nn.Module):
                 position_shift=None, auxiliary=True, graph_slot=None):
         """graph_slot : emplacement de cache du passage (itérations latentes), qui distingue ses graphes de décodage."""
         h_post_res = None
-        if self.hc_attn is not None:
-            h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
-            h = self.norm1(self.hc_attn.combine_input(x, h_pre))
-            h_post_res = h_post, h_res
+        graphs = _active_decode_graphs
+        if (graphs is not None and cache is not None and x.size(1) == 1 and dense is True and position_shift is None
+                and self.hc_attn is None and x.dtype == torch.float32 and self.attn._plain_decode()):
+            # Décodage : norme d'entrée, projections et RoPE rejouées en graphe ; cache et SDPA, de taille
+            # variable, exécutés normalement.
+            rope = self.attn.rope
+            rope._phase_tables(0, offset + 1, x.device, torch.float32)
+            positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
+            h, q, k, v = graphs.run((id(self), graph_slot, "attention_inputs"), self._decode_attention_inputs,
+                                    (x, positions), (rope._tables[4],))
+            attention, (k, v, key_valid, v_first, q_first) = self.attn._decode_attend(q, k, v, valid, cache, offset,
+                                                                                      use_cache)
         else:
-            h = self.norm1(x)
-        attention, (k, v, key_valid, v_first, q_first) = self.attn(
-            h, valid, offset=offset, cache=cache, use_cache=use_cache, v0=v0, q0=q0, dense=dense,
-            position_shift=position_shift,
-        )
+            if self.hc_attn is not None:
+                h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
+                h = self.norm1(self.hc_attn.combine_input(x, h_pre))
+                h_post_res = h_post, h_res
+            else:
+                h = self.norm1(x)
+            attention, (k, v, key_valid, v_first, q_first) = self.attn(
+                h, valid, offset=offset, cache=cache, use_cache=use_cache, v0=v0, q0=q0, dense=dense,
+                position_shift=position_shift,
+            )
         conv_prev, ssm_prev, ttt_prev = (None, None, None) if cache is None else (
             cache.conv_state, cache.ssm_state, cache.ttt_state)
         graphs = _active_decode_graphs
@@ -1638,6 +1699,11 @@ class DecoderBlock(nn.Module):
         else:
             x = x + self.dropout(mixed)
         return x, conv_state, ssm_state, ttt_state
+
+    def _decode_attention_inputs(self, x, positions, table):
+        """Norme d'entrée puis q, k, v d'un token (chemin rapide de l'attention)."""
+        h = self.norm1(x)
+        return (h, *self.attn._decode_project(h, positions, table))
 
     def _cross_and_experts_flat(self, x, h, valid, context, *context_kv):
         """Décodage capturé : entrées fixes à plat (contexte, puis clés et valeurs projetées du contexte)."""
