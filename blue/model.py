@@ -114,7 +114,10 @@ def _with_decode_graphs(method):
     """Rejouer en CUDA graphs la seconde moitié des blocs pendant la génération sur GPU."""
     @functools.wraps(method)
     def wrapper(self, input_ids, *args, **kwargs):
-        with blue_modules.decode_graphs(blue_modules.USE_DECODE_GRAPHS and input_ids.is_cuda):
+        # Captures amorties seulement sur des générations assez longues.
+        enabled = (blue_modules.USE_DECODE_GRAPHS and input_ids.is_cuda
+                   and kwargs.get("max_new_tokens", 64) >= blue_modules.DECODE_GRAPH_MIN_TOKENS)
+        with blue_modules.decode_graphs(enabled):
             return method(self, input_ids, *args, **kwargs)
     return wrapper
 

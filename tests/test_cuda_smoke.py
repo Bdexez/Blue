@@ -622,6 +622,7 @@ class DecodeGraphTests(unittest.TestCase):
                         captures.clear()
                         torch.manual_seed(3)
                         with mock.patch.object(modules, "USE_DECODE_GRAPHS", use), \
+                                mock.patch.object(modules, "DECODE_GRAPH_MIN_TOKENS", 1), \
                                 mock.patch.object(modules.DecodeGraphs, "_capture", counted):
                             first = model.generate(prompt[:1] if "beam_width" in kwargs else prompt,
                                                    max_new_tokens=8, eos_id=None, **kwargs,
@@ -636,6 +637,12 @@ class DecodeGraphTests(unittest.TestCase):
                             self.assertFalse(captures)
                     self.assertTrue(torch.equal(outputs[0][0], outputs[1][0]))
                     self.assertTrue(torch.equal(outputs[0][1], outputs[1][1]))
+        # Génération courte : sous DECODE_GRAPH_MIN_TOKENS, aucune capture (elle coûterait plus qu'elle ne rapporte).
+        captures.clear()
+        with mock.patch.object(modules.DecodeGraphs, "_capture", counted):
+            model.generate(prompt[:1], max_new_tokens=modules.DECODE_GRAPH_MIN_TOKENS - 1, eos_id=None,
+                           images=context["images"][:1], series=context["series"][:1])
+        self.assertFalse(captures)
 
     def test_graphed_decoding_keeps_exact_logits_with_recurrent_state(self):
         # Logits de 12 pas imposés, avec convolution, Gated DeltaNet, TTT et mémoire : un état du cache

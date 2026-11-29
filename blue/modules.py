@@ -1444,6 +1444,9 @@ class LatentResampler(nn.Module):
 # formes fixes pour un token et, servie par les noyaux sans synchronisation, se capture une fois
 # par génération puis se rejoue en un seul lancement. Désactivable pour les tests.
 USE_DECODE_GRAPHS = True
+# Les captures (trois graphes par bloc) coûtent environ 50 ms par génération pour le preset small :
+# 78 contre 28 ms pour 4 tokens, équilibre vers 16, 200 contre 380 ms pour 64 et 605 contre 1 517 ms pour 256.
+DECODE_GRAPH_MIN_TOKENS = 32
 _active_decode_graphs = None
 
 
