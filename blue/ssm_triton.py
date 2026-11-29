@@ -15,6 +15,8 @@ CHUNK pas ; la passe arrière refait chaque tranche depuis son point de reprise,
 import torch
 from torch.autograd.function import once_differentiable
 
+from .triton_support import triton_device
+
 try:
     import triton
     import triton.language as tl
@@ -25,7 +27,7 @@ CHUNK = 64
 
 
 def triton_ready(x: torch.Tensor) -> bool:
-    return triton is not None and x.is_cuda and torch.cuda.get_device_capability(x.device) >= (7, 0)
+    return triton_device(x)
 
 
 if triton is not None:

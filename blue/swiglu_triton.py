@@ -13,6 +13,8 @@ montée), et la passe arrière recalcule tout depuis cette entrée, en FP32 :
 import torch
 from torch.autograd.function import once_differentiable
 
+from .triton_support import triton_device
+
 try:
     import triton
     import triton.language as tl
@@ -21,8 +23,7 @@ except ImportError:
 
 
 def triton_ready(x: torch.Tensor) -> bool:
-    return (triton is not None and x.is_cuda and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
-            and torch.cuda.get_device_capability(x.device) >= (7, 0))
+    return (triton_device(x) and x.dtype in (torch.float32, torch.bfloat16, torch.float16))
 
 
 if triton is not None:

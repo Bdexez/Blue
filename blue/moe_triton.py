@@ -11,6 +11,8 @@ pondérée. Inférence seulement (sans gradient).
 
 import torch
 
+from .triton_support import triton_device
+
 try:
     import triton
     import triton.language as tl
@@ -21,10 +23,9 @@ MAX_SLOTS = 64
 
 
 def triton_ready(tokens: torch.Tensor, slots: int) -> bool:
-    return (triton is not None and tokens.is_cuda and slots <= MAX_SLOTS
+    return (triton_device(tokens) and slots <= MAX_SLOTS
             and not (torch.is_grad_enabled() and tokens.requires_grad)
-            and not torch.is_autocast_enabled("cuda")
-            and torch.cuda.get_device_capability(tokens.device) >= (7, 0))
+            and not torch.is_autocast_enabled("cuda"))
 
 
 if triton is not None:
