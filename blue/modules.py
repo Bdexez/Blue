@@ -1472,12 +1472,17 @@ _active_decode_graphs = None
 
 
 class DecodeGraphs:
-    """Graphes capturés pendant une génération (``Blue.generate``), par bloc et par forme."""
+    """Graphes de décodage d'un modèle, par bloc et par forme, conservés d'une génération à l'autre.
+
+    ``allow_capture`` faux (génération courte) : les graphes existants sont rejoués, mais aucun nouveau
+    n'est capturé.
+    """
 
     def __init__(self):
         # Une mémoire propre à chaque graphe : partagée, une capture ultérieure réutilisait des blocs
         # qu'un état du cache (vue sur une sortie d'un autre graphe) relisait au pas suivant.
         self.entries = {}
+        self.allow_capture = True
 
     def run(self, key, function, inputs, fixed, *, keep=(), **options):
         """Résultat de ``function(*inputs, *fixed, **options)``, rejoué en graphe si possible.
@@ -1494,6 +1499,8 @@ class DecodeGraphs:
         if isinstance(entry, dict) and entry["sources"] != sources:
             entry = None  # Contexte d'une autre génération : nouvelle capture.
         if entry is None:
+            if not self.allow_capture:
+                return function(*inputs, *fixed, **options)
             entry = self.entries[key] = self._capture(function, inputs, fixed, options, sources)
         if entry == "eager":
             return function(*inputs, *fixed, **options)
@@ -1536,11 +1543,13 @@ class DecodeGraphs:
 
 
 @contextmanager
-def decode_graphs(enabled):
-    """Activer les graphes de décodage pendant un bloc ``with`` (sans effet si ``enabled`` est faux)."""
+def decode_graphs(enabled, graphs=None, *, allow_capture=True):
+    """Activer pendant un bloc ``with`` les graphes ``graphs`` (nouveaux si None), sans effet si ``enabled`` est faux."""
     global _active_decode_graphs
     previous = _active_decode_graphs
-    _active_decode_graphs = DecodeGraphs() if enabled else None
+    _active_decode_graphs = (graphs if graphs is not None else DecodeGraphs()) if enabled else None
+    if _active_decode_graphs is not None:
+        _active_decode_graphs.allow_capture = allow_capture
     try:
         yield
     finally:
@@ -1691,7 +1700,7 @@ class DecoderBlock(nn.Module):
         if (graphs is not None and use_cache and x.size(1) == 1 and dense is True and not auxiliary
                 and self.moe._decode_kernel_ready(x)):
             x, balance, z_loss, usage, depth_loss, entropy = graphs.run(
-                (id(self), graph_slot, "experts"), self._cross_and_experts_flat, (x, h, valid), (context, *context_kv))
+                (id(self), graph_slot, "experts"), self._cross_and_experts_flat, (x, h, valid, context, *context_kv), ())
         else:
             x, balance, z_loss, usage, depth_loss, entropy = self._cross_and_experts(
                 x, h, valid, context, context_kv, dense, auxiliary)

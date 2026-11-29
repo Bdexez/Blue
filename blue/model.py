@@ -1,6 +1,7 @@
 import dataclasses
 from dataclasses import dataclass
 import functools
+import weakref
 import math
 from typing import NamedTuple
 
@@ -110,14 +111,26 @@ def evidential_dirichlet_loss(logits: torch.Tensor, labels: torch.Tensor, kl_reg
     return (bayes_risk + kl_reg * kl).mean()
 
 
+_DECODE_GRAPHS = weakref.WeakKeyDictionary()
+
+
 def _with_decode_graphs(method):
     """Rejouer en CUDA graphs la seconde moitié des blocs pendant la génération sur GPU."""
     @functools.wraps(method)
     def wrapper(self, input_ids, *args, **kwargs):
-        # Captures amorties seulement sur des générations assez longues.
-        enabled = (blue_modules.USE_DECODE_GRAPHS and input_ids.is_cuda
-                   and kwargs.get("max_new_tokens", 64) >= blue_modules.DECODE_GRAPH_MIN_TOKENS)
-        with blue_modules.decode_graphs(enabled):
+        enabled = blue_modules.USE_DECODE_GRAPHS and input_ids.is_cuda
+        graphs = None
+        if enabled:
+            # Graphes conservés tant que les paramètres et tampons gardent adresses, formes et types ; hors du
+            # modèle (dictionnaire à clés faibles), pour que copy.deepcopy et la sérialisation l'ignorent.
+            signature = tuple((t.data_ptr(), t.shape, t.dtype) for t in (*self.parameters(), *self.buffers()))
+            stored = _DECODE_GRAPHS.get(self)
+            if stored is None or stored[0] != signature:
+                stored = _DECODE_GRAPHS[self] = (signature, blue_modules.DecodeGraphs())
+            graphs = stored[1]
+        # Nouvelles captures amorties seulement sur des générations assez longues.
+        allow_capture = kwargs.get("max_new_tokens", 64) >= blue_modules.DECODE_GRAPH_MIN_TOKENS
+        with blue_modules.decode_graphs(enabled, graphs, allow_capture=allow_capture):
             return method(self, input_ids, *args, **kwargs)
     return wrapper
 

@@ -624,8 +624,10 @@ class DecodeGraphTests(unittest.TestCase):
             captures.append(result != "eager")
             return result
 
-        # Experts servis par le noyau de décodage (graphes), puis routage en profondeur (exécution normale).
+        # Branches récurrentes, puis routage en profondeur. Les graphes d'un modèle sont conservés d'un appel à
+        # l'autre : seul le premier sous-test capture, les suivants les rejouent.
         for changes in ({"ssm_state_dim": 8, "ttt_state_dim": 8}, {"depth_routing_capacity": 0.6}):
+            captured_once = []
             torch.manual_seed(0)
             model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()
             batch = synthetic_batch(model.config, batch_size=2, device="cuda")
@@ -650,17 +652,54 @@ class DecodeGraphTests(unittest.TestCase):
                                                     images=context["images"][:1], series=context["series"][:1])
                         outputs.append((first, second))
                         if use:
-                            self.assertTrue(captures and all(captures))  # Graphes réellement capturés.
+                            self.assertTrue(all(captures))  # Aucune capture retombée en exécution normale.
+                            captured_once.extend(captures)
                         else:
                             self.assertFalse(captures)
                     self.assertTrue(torch.equal(outputs[0][0], outputs[1][0]))
                     self.assertTrue(torch.equal(outputs[0][1], outputs[1][1]))
-        # Génération courte : sous DECODE_GRAPH_MIN_TOKENS, aucune capture (elle coûterait plus qu'elle ne rapporte).
+            self.assertTrue(captured_once)
+        # Génération courte sur un nouveau modèle : sous DECODE_GRAPH_MIN_TOKENS, aucune capture.
         captures.clear()
+        fresh = Blue(BlueConfig.preset("tiny")).cuda().eval()
         with mock.patch.object(modules.DecodeGraphs, "_capture", counted):
-            model.generate(prompt[:1], max_new_tokens=modules.DECODE_GRAPH_MIN_TOKENS - 1, eos_id=None,
+            fresh.generate(prompt[:1], max_new_tokens=modules.DECODE_GRAPH_MIN_TOKENS - 1, eos_id=None,
                            images=context["images"][:1], series=context["series"][:1])
         self.assertFalse(captures)
+
+    def test_decode_graphs_are_reused_until_parameters_change(self):
+        import copy
+        from unittest import mock
+        import blue.modules as modules
+        captures = []
+        capture = modules.DecodeGraphs._capture
+
+        def counted(self, *args):
+            captures.append(1)
+            return capture(self, *args)
+
+        torch.manual_seed(0)
+        model = Blue(BlueConfig.preset("tiny")).cuda().eval()
+        batch = synthetic_batch(model.config, batch_size=1, device="cuda")
+        prompts = [torch.randint(4, 200, (1, 6), device="cuda") for _ in range(3)]
+        context = dict(images=batch["images"], series=batch["series"])
+        with mock.patch.object(modules.DecodeGraphs, "_capture", counted):
+            model.generate(prompts[0], max_new_tokens=40, eos_id=None, **context)
+            first = len(captures)
+            reused = model.generate(prompts[1], max_new_tokens=40, eos_id=None, temperature=0.0, **context)
+            self.assertEqual(len(captures), first)  # Nouveau prompt et nouveau contexte : graphes rejoués.
+            short = model.generate(prompts[2], max_new_tokens=4, eos_id=None, temperature=0.0, **context)
+            self.assertEqual(len(captures), first)  # Génération courte : rejoués aussi, sans capture.
+            parameter = model.blocks[0].moe.router.weight
+            parameter.data = parameter.data.clone()  # Nouvelle adresse : les graphes doivent être recapturés.
+            model.generate(prompts[0], max_new_tokens=40, eos_id=None, **context)
+            self.assertGreater(len(captures), first)
+        with mock.patch.object(modules, "USE_DECODE_GRAPHS", False):
+            self.assertTrue(torch.equal(reused, model.generate(prompts[1], max_new_tokens=40, eos_id=None,
+                                                               temperature=0.0, **context)))
+            self.assertTrue(torch.equal(short, model.generate(prompts[2], max_new_tokens=4, eos_id=None,
+                                                              temperature=0.0, **context)))
+        copy.deepcopy(model)  # Les graphes restent hors du modèle.
 
     def test_graphed_decoding_keeps_exact_logits_with_recurrent_state(self):
         # Logits de 12 pas imposés, avec convolution, Gated DeltaNet, TTT et mémoire : un état du cache
