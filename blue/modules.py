@@ -272,11 +272,12 @@ except ImportError:  # PyTorch sans FlexAttention : chemins denses uniquement.
 # FlexAttention (noyaux Triton compilés par forme) remplace les scores [B, H, T, S] matérialisés par
 # le chemin manuel (écrêtage, oubli) ou par un masque dense (puits, fenêtre, clés invalides). Réservée
 # aux séquences d'au moins FLEX_MIN_LENGTH requêtes et clés : jamais au décodage, dont la longueur
-# des clés change à chaque token et imposerait une compilation par pas. Options hyper, 4 couches :
-# à 1 536 tokens, 297 contre 276 ms mais 641 contre 1 545 Mio ; à 2 048, 368 contre 381 ms et
-# 766 contre 2 428 Mio. Au-delà, la mémoire dense croît en T² et ne tient plus.
+# des clés change à chaque token et imposerait une compilation par pas. Options hyper, 4 couches,
+# pas d'entraînement : 512 tokens 247 -> 214 ms, 1 024 tokens 294 -> 215 ms (1 600 -> 803 Mio),
+# 2 048 tokens 383 -> 203 ms (2 428 -> 766 Mio). Preset small avec padding : neutre à 512 tokens,
+# 152 -> 132 ms à 1 024, mais 4 % plus lent à 256, d'où le seuil.
 USE_FLEX_ATTENTION = True
-FLEX_MIN_LENGTH = 2048
+FLEX_MIN_LENGTH = 512
 _compiled_flex = _compiled_block_mask = None
 
 
