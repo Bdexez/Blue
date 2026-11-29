@@ -1506,8 +1506,9 @@ class DecodeGraphs:
             same = all((a is None and b is None) or (a is not None and b is not None
                                                      and torch.allclose(a, b, rtol=1e-4, atol=1e-5))
                        for a, b in zip(out, expected))
-        except RuntimeError:
-            same = False  # Synchronisation ou opération non capturable : exécution normale.
+        except Exception:  # noqa: BLE001 - toute capture impossible retombe sur l'exécution normale,
+            # qui relance le même calcul (une vraie erreur du segment y réapparaît).
+            same = False
         if not same:
             return "eager"
         return dict(inputs=buffers, graph=graph, out=out, sources=sources)

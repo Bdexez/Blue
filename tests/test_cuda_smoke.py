@@ -673,3 +673,17 @@ class DecodeGraphTests(unittest.TestCase):
                             logits.append(output.logits[:, -1].clone())
                     runs.append(torch.stack(logits))
                 torch.testing.assert_close(runs[0], runs[1], rtol=0.0, atol=0.0)
+
+    def test_failed_capture_falls_back_to_eager_execution(self):
+        import blue.modules as modules
+        graphs = modules.DecodeGraphs()
+
+        def segment(x):
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError("opération non capturable")
+            return (x * 2,)
+
+        x = torch.ones(3, device="cuda")
+        self.assertEqual(graphs.run(("segment",), segment, (x,), ())[0].tolist(), [2.0, 2.0, 2.0])
+        self.assertEqual(graphs.run(("segment",), segment, (x + 1,), ())[0].tolist(), [4.0, 4.0, 4.0])
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
