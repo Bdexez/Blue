@@ -1407,11 +1407,13 @@ class DecodeGraphs:
         # qu'un état du cache (vue sur une sortie d'un autre graphe) relisait au pas suivant.
         self.entries = {}
 
-    def run(self, key, function, inputs, fixed, **options):
+    def run(self, key, function, inputs, fixed, *, keep=(), **options):
         """Résultat de ``function(*inputs, *fixed, **options)``, rejoué en graphe si possible.
 
         ``inputs`` (tenseurs ou None) sont recopiés à chaque appel ; ``fixed`` doivent rester les mêmes
-        tenseurs pendant la génération (une autre adresse provoque une nouvelle capture).
+        tenseurs pendant la génération (une autre adresse provoque une nouvelle capture). Les sorties
+        d'indices ``keep``, conservées au-delà du passage (états du cache), sont recopiées hors du graphe :
+        un autre passage du même bloc (itération latente, guidage sans contexte) rejoue le même graphe.
         """
         shapes = tuple(None if t is None else (tuple(t.shape), t.dtype) for t in inputs)
         key = (key, shapes)
@@ -1427,7 +1429,11 @@ class DecodeGraphs:
             if buffer is not None:
                 buffer.copy_(value)
         entry["graph"].replay()
-        return entry["out"]
+        out = entry["out"]
+        if keep:
+            out = tuple(value.clone() if index in keep and value is not None else value
+                        for index, value in enumerate(out))
+        return out
 
     def _capture(self, function, inputs, fixed, options, sources):
         buffers = tuple(None if t is None else t.clone() for t in inputs)
@@ -1565,7 +1571,8 @@ class DecoderBlock(nn.Module):
                 self.ls_moe.fill_(self.ls_init)
 
     def forward(self, x, valid, context, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
-                position_shift=None, auxiliary=True):
+                position_shift=None, auxiliary=True, graph_slot=None):
+        """graph_slot : emplacement de cache du passage (itérations latentes), qui distingue ses graphes de décodage."""
         h_post_res = None
         if self.hc_attn is not None:
             h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
@@ -1585,8 +1592,8 @@ class DecoderBlock(nn.Module):
             h_post, h_res = h_post_res
         if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
             x, conv_state, ssm_state, ttt_state = graphs.run(
-                (id(self), "mix"), self._mix, (x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res),
-                (), dense=dense)
+                (id(self), graph_slot, "mix"), self._mix, (x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res),
+                (), keep=(1, 2, 3), dense=dense)
         else:
             x, conv_state, ssm_state, ttt_state = self._mix(
                 x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, dense=dense)
@@ -1598,7 +1605,7 @@ class DecoderBlock(nn.Module):
         if (graphs is not None and use_cache and x.size(1) == 1 and dense is True and not auxiliary
                 and self.depth_router is None and self.moe._decode_kernel_ready(x)):
             x, balance, z_loss, usage, depth_loss, entropy = graphs.run(
-                (id(self), "experts"), self._cross_and_experts_flat, (x, h, valid), (context, *context_kv))
+                (id(self), graph_slot, "experts"), self._cross_and_experts_flat, (x, h, valid), (context, *context_kv))
         else:
             x, balance, z_loss, usage, depth_loss, entropy = self._cross_and_experts(
                 x, h, valid, context, context_kv, dense, auxiliary)

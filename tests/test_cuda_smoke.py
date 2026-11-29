@@ -607,13 +607,15 @@ class DecodeGraphTests(unittest.TestCase):
             return result
 
         # Experts servis par le noyau de décodage (graphes), puis routage en profondeur (exécution normale).
-        for changes in ({}, {"depth_routing_capacity": 0.6}):
+        for changes in ({"ssm_state_dim": 8, "ttt_state_dim": 8}, {"depth_routing_capacity": 0.6}):
             torch.manual_seed(0)
             model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()
             batch = synthetic_batch(model.config, batch_size=2, device="cuda")
             prompt = torch.randint(4, 200, (2, 6), device="cuda")
             context = dict(images=batch["images"], series=batch["series"])
-            for kwargs in (dict(temperature=0.0), dict(temperature=0.9), dict(temperature=0.0, beam_width=3)):
+            # Guidage sans contexte et décodage spéculatif : un second cache traverse les mêmes blocs.
+            for kwargs in (dict(temperature=0.0), dict(temperature=0.9), dict(temperature=0.0, beam_width=3),
+                           dict(temperature=0.9, context_guidance_scale=1.5), dict(temperature=0.9, speculative=True)):
                 with self.subTest(changes=changes, **kwargs):
                     outputs = []
                     for use in (True, False):
@@ -638,19 +640,23 @@ class DecodeGraphTests(unittest.TestCase):
     def test_graphed_decoding_keeps_exact_logits_with_recurrent_state(self):
         # Logits de 12 pas imposés, avec convolution, Gated DeltaNet, TTT et mémoire : un état du cache
         # relu au pas suivant ne doit pas être écrasé par un autre graphe (ancienne mémoire partagée).
+        # Deux itérations latentes : chaque bloc passe deux fois par token, avec deux emplacements de cache.
         import blue.modules as modules
-        torch.manual_seed(0)
-        model = Blue(replace(BlueConfig.preset("tiny"), ssm_state_dim=8, ttt_state_dim=8, memory_slots=4)).cuda().eval()
-        batch = synthetic_batch(model.config, batch_size=2, device="cuda")
-        prompt = torch.randint(4, 200, (2, 6), device="cuda")
-        forced = torch.randint(4, 200, (2, 12), device="cuda")
-        runs = []
-        for use in (True, False):
-            logits = []
-            with torch.inference_mode(), modules.decode_graphs(use):
-                output = model(prompt, use_cache=True, images=batch["images"], series=batch["series"])
-                for step in range(forced.size(1)):
-                    output = model(forced[:, step:step + 1], cache=output.cache, use_cache=True)
-                    logits.append(output.logits[:, -1].clone())
-            runs.append(torch.stack(logits))
-        torch.testing.assert_close(runs[0], runs[1], rtol=0.0, atol=0.0)
+        for steps in (1, 2):
+            with self.subTest(latent_reasoning_steps=steps):
+                torch.manual_seed(0)
+                model = Blue(replace(BlueConfig.preset("tiny"), ssm_state_dim=8, ttt_state_dim=8, memory_slots=4,
+                                     latent_reasoning_steps=steps)).cuda().eval()
+                batch = synthetic_batch(model.config, batch_size=2, device="cuda")
+                prompt = torch.randint(4, 200, (2, 6), device="cuda")
+                forced = torch.randint(4, 200, (2, 12), device="cuda")
+                runs = []
+                for use in (True, False):
+                    logits = []
+                    with torch.inference_mode(), modules.decode_graphs(use):
+                        output = model(prompt, use_cache=True, images=batch["images"], series=batch["series"])
+                        for step in range(forced.size(1)):
+                            output = model(forced[:, step:step + 1], cache=output.cache, use_cache=True)
+                            logits.append(output.logits[:, -1].clone())
+                    runs.append(torch.stack(logits))
+                torch.testing.assert_close(runs[0], runs[1], rtol=0.0, atol=0.0)

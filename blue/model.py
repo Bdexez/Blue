@@ -665,7 +665,7 @@ class Blue(nn.Module):
                         x, valid, latents, offset=offset,
                         cache=None if cache is None else cache.layers[cache_slot],
                         use_cache=use_cache, v0=v0, q0=q0, dense=dense, position_shift=position_shift,
-                        auxiliary=not use_cache,
+                        auxiliary=not use_cache, graph_slot=cache_slot,
                     )
                     if use_cache:
                         next_layers.append(result.cache)
