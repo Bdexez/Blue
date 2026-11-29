@@ -1403,30 +1403,37 @@ class DecodeGraphs:
     """Graphes capturés pendant une génération (``Blue.generate``), par bloc et par forme."""
 
     def __init__(self):
+        # Une mémoire propre à chaque graphe : partagée, une capture ultérieure réutilisait des blocs
+        # qu'un état du cache (vue sur une sortie d'un autre graphe) relisait au pas suivant.
         self.entries = {}
-        self.pool = torch.cuda.graph_pool_handle()
 
-    def run(self, block, x, h, valid, context, context_kv):
-        key = (id(block), tuple(x.shape), tuple(h.shape))
+    def run(self, key, function, inputs, fixed, **options):
+        """Résultat de ``function(*inputs, *fixed, **options)``, rejoué en graphe si possible.
+
+        ``inputs`` (tenseurs ou None) sont recopiés à chaque appel ; ``fixed`` doivent rester les mêmes
+        tenseurs pendant la génération (une autre adresse provoque une nouvelle capture).
+        """
+        shapes = tuple(None if t is None else (tuple(t.shape), t.dtype) for t in inputs)
+        key = (key, shapes)
+        sources = tuple(t.data_ptr() for t in fixed)
         entry = self.entries.get(key)
-        sources = tuple(tensor.data_ptr() for tensor in (context, *context_kv))
-        if entry is not None and entry != "eager" and entry["sources"] != sources:
+        if isinstance(entry, dict) and entry["sources"] != sources:
             entry = None  # Contexte d'une autre génération : nouvelle capture.
         if entry is None:
-            entry = self.entries[key] = self._capture(block, x, h, valid, context, context_kv, sources)
+            entry = self.entries[key] = self._capture(function, inputs, fixed, options, sources)
         if entry == "eager":
-            return block._cross_and_experts(x, h, valid, context, context_kv, True, False)
-        entry["x"].copy_(x)
-        entry["h"].copy_(h)
-        entry["valid"].copy_(valid)
+            return function(*inputs, *fixed, **options)
+        for buffer, value in zip(entry["inputs"], inputs):
+            if buffer is not None:
+                buffer.copy_(value)
         entry["graph"].replay()
         return entry["out"]
 
-    def _capture(self, block, x, h, valid, context, context_kv, sources):
-        static = dict(x=x.clone(), h=h.clone(), valid=valid.clone(), sources=sources)
+    def _capture(self, function, inputs, fixed, options, sources):
+        buffers = tuple(None if t is None else t.clone() for t in inputs)
 
         def run():
-            return block._cross_and_experts(static["x"], static["h"], static["valid"], context, context_kv, True, False)
+            return function(*buffers, *fixed, **options)
 
         try:
             side = torch.cuda.Stream()
@@ -1436,17 +1443,17 @@ class DecodeGraphs:
                     expected = run()
             torch.cuda.current_stream().wait_stream(side)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self.pool):
+            with torch.cuda.graph(graph):
                 out = run()
             graph.replay()
-            same = all(a is None and b is None or (a is not None and b is not None and torch.allclose(a, b, rtol=1e-4, atol=1e-5))
+            same = all((a is None and b is None) or (a is not None and b is not None
+                                                     and torch.allclose(a, b, rtol=1e-4, atol=1e-5))
                        for a, b in zip(out, expected))
         except RuntimeError:
             same = False  # Synchronisation ou opération non capturable : exécution normale.
         if not same:
             return "eager"
-        static.update(graph=graph, out=out)
-        return static
+        return dict(inputs=buffers, graph=graph, out=out, sources=sources)
 
 
 @contextmanager
@@ -1559,35 +1566,30 @@ class DecoderBlock(nn.Module):
 
     def forward(self, x, valid, context, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
                 position_shift=None, auxiliary=True):
+        h_post_res = None
         if self.hc_attn is not None:
             h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
             h = self.norm1(self.hc_attn.combine_input(x, h_pre))
+            h_post_res = h_post, h_res
         else:
             h = self.norm1(x)
         attention, (k, v, key_valid, v_first, q_first) = self.attn(
             h, valid, offset=offset, cache=cache, use_cache=use_cache, v0=v0, q0=q0, dense=dense,
             position_shift=position_shift,
         )
-        local, conv_state = self.conv(h, valid, None if cache is None else cache.conv_state)
-        if self.mixer_router is not None:
-            m_attn, m_conv, m_ssm, m_ttt = (2.0 * torch.sigmoid(self.mixer_router(h))).to(attention.dtype).chunk(4, dim=-1)
-        else:
-            m_attn = m_conv = m_ssm = m_ttt = 1.0
-        mixed = m_attn * attention + m_conv * (torch.sigmoid(self.mix_gate) * local)
-        ssm_state = None
-        if self.ssm is not None:
-            recurrent, ssm_state = self.ssm(h, valid, None if cache is None else cache.ssm_state)
-            mixed = mixed + m_ssm * (torch.sigmoid(self.ssm_gate) * recurrent)
-        ttt_state = None
-        if self.ttt is not None:
-            fast_weight_out, ttt_state = self.ttt(h, valid, None if cache is None else cache.ttt_state)
-            mixed = mixed + m_ttt * (torch.sigmoid(self.ttt_gate) * fast_weight_out)
-        if self.ls_attn is not None:
-            mixed = mixed * self.ls_attn.to(mixed.dtype)
+        conv_prev, ssm_prev, ttt_prev = (None, None, None) if cache is None else (
+            cache.conv_state, cache.ssm_state, cache.ttt_state)
+        graphs = _active_decode_graphs
+        h_post = h_res = None
         if self.hc_attn is not None:
-            x = self.hc_attn.update_streams(x, self.dropout(mixed), h_post, h_res)
+            h_post, h_res = h_post_res
+        if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
+            x, conv_state, ssm_state, ttt_state = graphs.run(
+                (id(self), "mix"), self._mix, (x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res),
+                (), dense=dense)
         else:
-            x = x + self.dropout(mixed)
+            x, conv_state, ssm_state, ttt_state = self._mix(
+                x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, dense=dense)
         if cache is not None and cache.context_key is not None:
             context_kv = cache.context_key, cache.context_value
         else:
@@ -1595,7 +1597,8 @@ class DecoderBlock(nn.Module):
         graphs = _active_decode_graphs
         if (graphs is not None and use_cache and x.size(1) == 1 and dense is True and not auxiliary
                 and self.depth_router is None and self.moe._decode_kernel_ready(x)):
-            x, balance, z_loss, usage, depth_loss, entropy = graphs.run(self, x, h, valid, context, context_kv)
+            x, balance, z_loss, usage, depth_loss, entropy = graphs.run(
+                (id(self), "experts"), self._cross_and_experts_flat, (x, h, valid), (context, *context_kv))
         else:
             x, balance, z_loss, usage, depth_loss, entropy = self._cross_and_experts(
                 x, h, valid, context, context_kv, dense, auxiliary)
@@ -1604,6 +1607,34 @@ class DecoderBlock(nn.Module):
                       if use_cache else None)
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
                                   v_first, q_first, entropy)
+
+    def _mix(self, x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, *, dense=None):
+        """Convolution, branches récurrentes et résidu de la première moitié du bloc."""
+        local, conv_state = self.conv(h, valid, conv_prev)
+        if self.mixer_router is not None:
+            m_attn, m_conv, m_ssm, m_ttt = (2.0 * torch.sigmoid(self.mixer_router(h))).to(attention.dtype).chunk(4, dim=-1)
+        else:
+            m_attn = m_conv = m_ssm = m_ttt = 1.0
+        mixed = m_attn * attention + m_conv * (torch.sigmoid(self.mix_gate) * local)
+        ssm_state = None
+        if self.ssm is not None:
+            recurrent, ssm_state = self.ssm(h, valid, ssm_prev)
+            mixed = mixed + m_ssm * (torch.sigmoid(self.ssm_gate) * recurrent)
+        ttt_state = None
+        if self.ttt is not None:
+            fast_weight_out, ttt_state = self.ttt(h, valid, ttt_prev, dense=dense)
+            mixed = mixed + m_ttt * (torch.sigmoid(self.ttt_gate) * fast_weight_out)
+        if self.ls_attn is not None:
+            mixed = mixed * self.ls_attn.to(mixed.dtype)
+        if self.hc_attn is not None:
+            x = self.hc_attn.update_streams(x, self.dropout(mixed), h_post, h_res)
+        else:
+            x = x + self.dropout(mixed)
+        return x, conv_state, ssm_state, ttt_state
+
+    def _cross_and_experts_flat(self, x, h, valid, context, *context_kv):
+        """Décodage capturé : entrées fixes à plat (contexte, puis clés et valeurs projetées du contexte)."""
+        return self._cross_and_experts(x, h, valid, context, context_kv, True, False)
 
     def _cross_and_experts(self, x, h, valid, context, context_kv, dense, auxiliary):
         """Attention croisée puis experts : seconde moitié du bloc, de formes fixes au décodage."""

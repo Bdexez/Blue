@@ -628,9 +628,29 @@ class DecodeGraphTests(unittest.TestCase):
                             second = model.generate(prompt[:1], max_new_tokens=5, eos_id=None, temperature=0.0,
                                                     images=context["images"][:1], series=context["series"][:1])
                         outputs.append((first, second))
-                        if use and not changes:
+                        if use:
                             self.assertTrue(captures and all(captures))  # Graphes réellement capturés.
-                        if not use or changes:
-                            self.assertFalse(any(captures))
+                        else:
+                            self.assertFalse(captures)
                     self.assertTrue(torch.equal(outputs[0][0], outputs[1][0]))
                     self.assertTrue(torch.equal(outputs[0][1], outputs[1][1]))
+
+    def test_graphed_decoding_keeps_exact_logits_with_recurrent_state(self):
+        # Logits de 12 pas imposés, avec convolution, Gated DeltaNet, TTT et mémoire : un état du cache
+        # relu au pas suivant ne doit pas être écrasé par un autre graphe (ancienne mémoire partagée).
+        import blue.modules as modules
+        torch.manual_seed(0)
+        model = Blue(replace(BlueConfig.preset("tiny"), ssm_state_dim=8, ttt_state_dim=8, memory_slots=4)).cuda().eval()
+        batch = synthetic_batch(model.config, batch_size=2, device="cuda")
+        prompt = torch.randint(4, 200, (2, 6), device="cuda")
+        forced = torch.randint(4, 200, (2, 12), device="cuda")
+        runs = []
+        for use in (True, False):
+            logits = []
+            with torch.inference_mode(), modules.decode_graphs(use):
+                output = model(prompt, use_cache=True, images=batch["images"], series=batch["series"])
+                for step in range(forced.size(1)):
+                    output = model(forced[:, step:step + 1], cache=output.cache, use_cache=True)
+                    logits.append(output.logits[:, -1].clone())
+            runs.append(torch.stack(logits))
+        torch.testing.assert_close(runs[0], runs[1], rtol=0.0, atol=0.0)

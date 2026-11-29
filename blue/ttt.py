@@ -90,7 +90,9 @@ class TTTLinear(nn.Module):
         packed = torch.cat((self.W0.float(), self.b0.float().unsqueeze(-2)), dim=-2)  # [H, K+1, K]
         return packed.unsqueeze(0).expand(batch_size, -1, -1, -1).to(device)
 
-    def forward(self, x: torch.Tensor, valid: torch.Tensor, state: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, valid: torch.Tensor, state: torch.Tensor | None = None, *,
+                dense: bool | None = None):
+        """dense : indication, connue de l'appelant, que toutes les positions sont valides (aucune synchronisation)."""
         b, t, _ = x.shape
         q, k, v = self.qkv_proj(x).view(b, t, 3, self.n_heads, self.state_dim).unbind(2)
         gate = F.silu(self.gate_proj(x)).view(b, t, self.n_heads, self.state_dim)
@@ -120,7 +122,7 @@ class TTTLinear(nn.Module):
             offset = per_head(gamma * (beta - (v_f - k_f)))  # [BH, T, K]
             eta_heads = per_head(eta)  # [BH, T]
             alpha_heads = per_head(alpha) if alpha is not None else None
-            masked = not bool(valid.all())
+            masked = not (bool(valid.all()) if dense is None else dense)
             mask = per_head(valid[:, :, None].expand(b, t, self.n_heads)) if masked else None
             if triton_ready(x) and self.use_triton:
                 z_q, packed = ttt_recurrence(
