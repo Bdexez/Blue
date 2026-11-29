@@ -1,5 +1,6 @@
 """Briques différentiables du modèle ; aucun poids préentraîné externe."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 from typing import NamedTuple
@@ -1006,6 +1007,11 @@ class SparseMoE(nn.Module):
             with torch.no_grad():
                 self.routed_log_scale.zero_()
 
+    def _decode_kernel_ready(self, x) -> bool:
+        """Le décodage de ``x`` [B, 1, ...] passera par le noyau Triton des experts, sans synchronisation."""
+        rows = x.size(0) * x.size(1)
+        return moe_triton_ready(x.detach(), rows * self.top_k) and self._plain_experts()
+
     def _plain_experts(self) -> bool:
         """Experts SwiGLU (KAN de même degré admis) sans DoRA ni quantification, tenseurs contigus d'un même type."""
         first = self.experts[0]
@@ -1386,6 +1392,75 @@ class LatentResampler(nn.Module):
         return x
 
 
+# CUDA graphs du décodage : la seconde moitié de chaque bloc (attention croisée, experts) a des
+# formes fixes pour un token et, servie par les noyaux sans synchronisation, se capture une fois
+# par génération puis se rejoue en un seul lancement. Désactivable pour les tests.
+USE_DECODE_GRAPHS = True
+_active_decode_graphs = None
+
+
+class DecodeGraphs:
+    """Graphes capturés pendant une génération (``Blue.generate``), par bloc et par forme."""
+
+    def __init__(self):
+        self.entries = {}
+        self.pool = torch.cuda.graph_pool_handle()
+
+    def run(self, block, x, h, valid, context, context_kv):
+        key = (id(block), tuple(x.shape), tuple(h.shape))
+        entry = self.entries.get(key)
+        sources = tuple(tensor.data_ptr() for tensor in (context, *context_kv))
+        if entry is not None and entry != "eager" and entry["sources"] != sources:
+            entry = None  # Contexte d'une autre génération : nouvelle capture.
+        if entry is None:
+            entry = self.entries[key] = self._capture(block, x, h, valid, context, context_kv, sources)
+        if entry == "eager":
+            return block._cross_and_experts(x, h, valid, context, context_kv, True, False)
+        entry["x"].copy_(x)
+        entry["h"].copy_(h)
+        entry["valid"].copy_(valid)
+        entry["graph"].replay()
+        return entry["out"]
+
+    def _capture(self, block, x, h, valid, context, context_kv, sources):
+        static = dict(x=x.clone(), h=h.clone(), valid=valid.clone(), sources=sources)
+
+        def run():
+            return block._cross_and_experts(static["x"], static["h"], static["valid"], context, context_kv, True, False)
+
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(2):  # Échauffement : tables d'adresses et allocations hors capture.
+                    expected = run()
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self.pool):
+                out = run()
+            graph.replay()
+            same = all(a is None and b is None or (a is not None and b is not None and torch.allclose(a, b, rtol=1e-4, atol=1e-5))
+                       for a, b in zip(out, expected))
+        except RuntimeError:
+            same = False  # Synchronisation ou opération non capturable : exécution normale.
+        if not same:
+            return "eager"
+        static.update(graph=graph, out=out)
+        return static
+
+
+@contextmanager
+def decode_graphs(enabled):
+    """Activer les graphes de décodage pendant un bloc ``with`` (sans effet si ``enabled`` est faux)."""
+    global _active_decode_graphs
+    previous = _active_decode_graphs
+    _active_decode_graphs = DecodeGraphs() if enabled else None
+    try:
+        yield
+    finally:
+        _active_decode_graphs = previous
+
+
 class DecoderBlockOutput(NamedTuple):
     """Sorties d'un bloc ; rien n'est conservé dans les modules entre deux passes."""
 
@@ -1517,6 +1592,21 @@ class DecoderBlock(nn.Module):
             context_kv = cache.context_key, cache.context_value
         else:
             context_kv = self.cross.project_context(context)
+        graphs = _active_decode_graphs
+        if (graphs is not None and use_cache and x.size(1) == 1 and dense is True and not auxiliary
+                and self.depth_router is None and self.moe._decode_kernel_ready(x)):
+            x, balance, z_loss, usage, depth_loss, entropy = graphs.run(self, x, h, valid, context, context_kv)
+        else:
+            x, balance, z_loss, usage, depth_loss, entropy = self._cross_and_experts(
+                x, h, valid, context, context_kv, dense, auxiliary)
+        next_cache = (LayerCache(k, v, key_valid, conv_state, offset + x.size(1) - k.size(-2),
+                                 *context_kv, ssm_state=ssm_state, ttt_state=ttt_state)
+                      if use_cache else None)
+        return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
+                                  v_first, q_first, entropy)
+
+    def _cross_and_experts(self, x, h, valid, context, context_kv, dense, auxiliary):
+        """Attention croisée puis experts : seconde moitié du bloc, de formes fixes au décodage."""
         if self.hc_cross is not None:
             c_pre, c_post, c_res = self.hc_cross.routing_weights(x)
             cross_in = self.norm2(self.hc_cross.combine_input(x, c_pre))
@@ -1562,11 +1652,7 @@ class DecoderBlock(nn.Module):
             x = self.hc_moe.update_streams(x, self.dropout(update), m_post, m_res) * valid[:, :, None, None]
         else:
             x = (x + self.dropout(update)) * valid.unsqueeze(-1)
-        next_cache = (LayerCache(k, v, key_valid, conv_state, offset + x.size(1) - k.size(-2),
-                                 *context_kv, ssm_state=ssm_state, ttt_state=ttt_state)
-                      if use_cache else None)
-        return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
-                                  v_first, q_first, entropy)
+        return x, balance, z_loss, usage, depth_loss, entropy
 
 
 class QuantileForecastHead(nn.Module):
