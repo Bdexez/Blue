@@ -549,3 +549,32 @@ class QuantizationRangeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CausalConvDecodeTests(unittest.TestCase):
+    def test_single_token_weighted_sum_matches_the_convolution(self):
+        from blue.modules import GatedCausalConv
+        torch.manual_seed(0)
+        for kernel in (2, 3, 4):
+            with self.subTest(kernel=kernel):
+                layer = GatedCausalConv(16, kernel)
+                layer.enable_diff_branch()
+                with torch.no_grad():
+                    for parameter in layer.parameters():
+                        parameter.normal_(0.0, 0.3)
+                x = torch.randn(3, 1, 16)
+                valid = torch.ones(3, 1, dtype=torch.bool)
+                state = torch.randn(3, 16, kernel - 1)
+                fast, fast_state = layer(x, valid, state)
+                # Référence : la convolution oneDNN, appliquée à la même fenêtre.
+                u, gate = layer.proj(x).chunk(2, dim=-1)
+                joined = torch.cat((state, (u * valid.unsqueeze(-1)).transpose(1, 2)), -1)
+                y = layer.conv(joined).transpose(1, 2)
+                d1 = (joined[..., kernel - 1:] - joined[..., kernel - 2:-1]).transpose(1, 2)
+                y = y + layer.vel_gain * d1
+                if kernel >= 3:
+                    d2 = (joined[..., kernel - 1:] - 2.0 * joined[..., kernel - 2:-1] + joined[..., kernel - 3:-2])
+                    y = y + layer.acc_gain * d2.transpose(1, 2)
+                expected = layer.out(torch.nn.functional.silu(y) * torch.sigmoid(gate))
+                torch.testing.assert_close(fast, expected, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(fast_state, joined[..., -(kernel - 1):])

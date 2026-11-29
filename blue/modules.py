@@ -977,7 +977,12 @@ class GatedCausalConv(nn.Module):
         if state is None:
             state = u.new_zeros(u.size(0), u.size(1), self.kernel - 1)
         joined = torch.cat((state, u), -1)
-        y = self.conv(joined).transpose(1, 2)
+        if joined.size(-1) == self.kernel and not joined.is_cuda:
+            # Un token sur CPU : la convolution en profondeur se réduit à une somme pondérée de la fenêtre,
+            # sans l'appel oneDNN (environ 50 µs par couche au décodage).
+            y = (joined * self.conv.weight[:, 0].to(joined.dtype)).sum(-1, keepdim=True).transpose(1, 2)
+        else:
+            y = self.conv(joined).transpose(1, 2)
         if self.vel_gain is not None and self.kernel >= 2:
             u_cur = joined[..., (self.kernel - 1):]
             u_prev1 = joined[..., (self.kernel - 2):-1]
