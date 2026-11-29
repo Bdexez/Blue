@@ -84,6 +84,7 @@ Mesures de `tools/benchmark_hotpaths.py`, médianes après échauffement : prese
 | Mémoire épisodique, avant + arrière | 77.4 ms | 59.8 ms | ×1.29 |
 | Décodage, `small` | 9.38 ms/token | 8.79 ms/token | ×1.07 |
 | Décodage, `small`, sans pertes de routage pendant la génération (mesure ultérieure) | 9.05 ms/token | 8.67 ms/token | ×1.04 |
+| Décodage, `small` : convolution causale d'un token en somme pondérée | 8.74 ms/token | 8.14 ms/token | ×1.07 |
 | Recherche exacte, 3 000 vecteurs contre eux-mêmes | 23.1 s | 0.69 s | ×33 |
 | `predict`, 512 lignes texte + série (`--batch-size 32`) | 8.1 s | 1.5 s | ×5.4 |
 | Pas d'optimiseur AdamW, `small` : version fusionnée | 103 ms | 29 ms | ×3.55 |
