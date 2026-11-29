@@ -706,3 +706,20 @@ class DecodeGraphTests(unittest.TestCase):
         self.assertEqual(graphs.run(("segment",), segment, (x + 1,), ())[0].tolist(), [4.0, 4.0, 4.0])
         self.assertFalse(torch.cuda.is_current_stream_capturing())
 
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonProbeTests(unittest.TestCase):
+    def test_broken_triton_disables_the_kernels(self):
+        from unittest import mock
+        import blue.triton_support as support
+        if support.triton is None:
+            self.skipTest("Triton indisponible")
+        x = torch.zeros(1, device="cuda")
+        self.assertTrue(support.triton_device(x))
+        with mock.patch.dict(support._CAPABLE, clear=True), \
+                mock.patch.object(support, "_probe_kernel", mock.MagicMock(side_effect=RuntimeError("cc absent"))), \
+                self.assertWarns(RuntimeWarning):
+            self.assertFalse(support.triton_device(x))
+            self.assertFalse(support.triton_device(x))  # Résultat mémorisé : une seule sonde.
+        self.assertTrue(support.triton_device(x))
