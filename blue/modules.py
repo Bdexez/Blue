@@ -1492,8 +1492,8 @@ class DecodeGraphs:
     def run(self, key, function, inputs, fixed, *, keep=(), **options):
         """Résultat de ``function(*inputs, *fixed, **options)``, rejoué en graphe si possible.
 
-        ``inputs`` (tenseurs ou None) sont recopiés à chaque appel ; ``fixed`` doivent rester les mêmes
-        tenseurs pendant la génération (une autre adresse provoque une nouvelle capture). Les sorties
+        ``inputs`` (tenseurs ou None) sont recopiés à chaque appel ; ``fixed`` sont lus en place et doivent
+        rester les mêmes tenseurs (une autre adresse provoque une nouvelle capture). Les sorties
         d'indices ``keep``, conservées au-delà du passage (états du cache), sont recopiées hors du graphe :
         un autre passage du même bloc (itération latente, guidage sans contexte) rejoue le même graphe.
         """
@@ -1502,7 +1502,7 @@ class DecodeGraphs:
         sources = tuple(None if t is None else t.data_ptr() for t in fixed)  # MLA croisée : valeurs None.
         entry = self.entries.get(key)
         if isinstance(entry, dict) and entry["sources"] != sources:
-            entry = None  # Contexte d'une autre génération : nouvelle capture.
+            entry = None  # Entrée fixe remplacée (table RoPE agrandie) : nouvelle capture.
         if entry is None:
             if not self.allow_capture:
                 return function(*inputs, *fixed, **options)
