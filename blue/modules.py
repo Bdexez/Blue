@@ -1468,7 +1468,7 @@ class DecodeGraphs:
         """
         shapes = tuple(None if t is None else (tuple(t.shape), t.dtype) for t in inputs)
         key = (key, shapes)
-        sources = tuple(t.data_ptr() for t in fixed)
+        sources = tuple(None if t is None else t.data_ptr() for t in fixed)  # MLA croisée : valeurs None.
         entry = self.entries.get(key)
         if isinstance(entry, dict) and entry["sources"] != sources:
             entry = None  # Contexte d'une autre génération : nouvelle capture.
@@ -1667,7 +1667,7 @@ class DecoderBlock(nn.Module):
             context_kv = self.cross.project_context(context)
         graphs = _active_decode_graphs
         if (graphs is not None and use_cache and x.size(1) == 1 and dense is True and not auxiliary
-                and self.depth_router is None and self.moe._decode_kernel_ready(x)):
+                and self.moe._decode_kernel_ready(x)):
             x, balance, z_loss, usage, depth_loss, entropy = graphs.run(
                 (id(self), graph_slot, "experts"), self._cross_and_experts_flat, (x, h, valid), (context, *context_kv))
         else:
@@ -1747,7 +1747,13 @@ class DecoderBlock(nn.Module):
                 mean_prob = (depth_prob * valid.float()).sum() / valid.sum().clamp_min(1)
                 depth_loss = (mean_prob - self.depth_capacity).square()
             selected = valid & (depth_prob >= 0.5)
-            update, balance, z_loss, usage, entropy = self.moe(moe_in, selected, auxiliary=auxiliary)
+            if auxiliary:
+                update, balance, z_loss, usage, entropy = self.moe(moe_in, selected, auxiliary=auxiliary)
+            else:
+                # Génération : tous les tokens valides passent par les experts, sans la synchronisation de
+                # nonzero, puis les non sélectionnés sont annulés (mêmes états ; l'usage les compte aussi).
+                update, balance, z_loss, usage, entropy = self.moe(moe_in, valid, dense=dense, auxiliary=False)
+                update = torch.where(selected.unsqueeze(-1), update, torch.zeros_like(update))
             update = update * depth_prob.to(update.dtype).unsqueeze(-1)
         else:
             update, balance, z_loss, usage, entropy = self.moe(moe_in, valid, dense=dense, auxiliary=auxiliary)

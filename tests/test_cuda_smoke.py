@@ -649,15 +649,17 @@ class DecodeGraphTests(unittest.TestCase):
         # relu au pas suivant ne doit pas être écrasé par un autre graphe (ancienne mémoire partagée).
         # Deux itérations latentes : chaque bloc passe deux fois par token, avec deux emplacements de cache.
         import blue.modules as modules
-        for steps in (1, 2):
-            with self.subTest(latent_reasoning_steps=steps):
+        # Routage en profondeur, hyper-connexions et MLA (valeurs croisées None) : graphes sans chemin rapide d'attention.
+        variants = ((1, {}), (2, {}), (1, dict(depth_routing_capacity=0.6, residual_streams=2, kv_lora_rank=16)))
+        for steps, extra in variants:
+            with self.subTest(latent_reasoning_steps=steps, **extra):
                 torch.manual_seed(0)
                 # Fenêtre de 8 tokens : 6 + 12 positions traversent le masque de fenêtre et l'éviction du cache
                 # du chemin rapide de l'attention.
                 model = Blue(replace(BlueConfig.preset("tiny"), ssm_state_dim=8, ttt_state_dim=8, memory_slots=4,
-                                     latent_reasoning_steps=steps, sliding_window=8)).cuda().eval()
+                                     latent_reasoning_steps=steps, sliding_window=8, **extra)).cuda().eval()
                 self.assertTrue(any(block.attn.window for block in model.blocks))
-                self.assertTrue(all(block.attn._plain_decode() for block in model.blocks))
+                self.assertEqual(all(block.attn._plain_decode() for block in model.blocks), not extra)
                 batch = synthetic_batch(model.config, batch_size=2, device="cuda")
                 prompt = torch.randint(4, 200, (2, 6), device="cuda")
                 forced = torch.randint(4, 200, (2, 12), device="cuda")
