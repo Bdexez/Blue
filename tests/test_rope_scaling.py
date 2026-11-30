@@ -45,6 +45,22 @@ class RopeScalingTests(unittest.TestCase):
             (reference,) = torch.autograd.grad((pairwise(rope, reference_x, 2) * direction).sum(), reference_x)
             torch.testing.assert_close(grad, reference, rtol=1e-6, atol=1e-6)
 
+    def test_positions_tensor_matches_the_offset(self):
+        # Décodage rejoué en CUDA graph : positions lues dans un tenseur au lieu d'un décalage Python.
+        generator = torch.Generator().manual_seed(5)
+        for dtype in (torch.float32, torch.bfloat16):
+            rope = RotaryEmbedding(16, 10000.0, scaling_type="yarn", scaling_factor=2.0)
+            full = torch.randn(2, 3, 1, 24, generator=generator).to(dtype)
+            for x in (full[..., :16], full[..., 1:17]):  # Paires alignées (produit complexe) ou non.
+                for offset in (0, 6, 37):
+                    with self.subTest(dtype=dtype, start=x.storage_offset() % 24, offset=offset):
+                        expected = rope(x, offset)
+                        rope._phase_tables(0, offset + 1, x.device, x.dtype)
+                        positions = torch.full((1,), offset, dtype=torch.long)
+                        self.assertTrue(torch.equal(rope(x, positions=positions), expected))
+            with self.assertRaises(ValueError):
+                rope(full[..., :16], 0, torch.tensor([0, 1]), positions=torch.zeros(1, dtype=torch.long))
+
     def test_config_validation(self):
         base = BlueConfig.preset("tiny")
         for bad in (
