@@ -33,6 +33,23 @@ Cet audit a relu les modules du modèle, de l'entraînement, du décodage, de l'
 
 ## Performances
 
+### Bilan du banc `tools/benchmark_hotpaths.py` (2 décembre 2026)
+
+Même banc et même machine (RTX 3060 Ti, Ryzen 6 cœurs), au début puis à la fin de la session des noyaux Triton, des optimiseurs et des CUDA graphs de décodage ; le détail de chaque changement suit.
+
+| Mesure | Début | Fin | Gain |
+| --- | ---: | ---: | ---: |
+| GPU, pas d'entraînement `small` | 57.0 ms | 50.4 ms | ×1.13 |
+| GPU, pas d'entraînement `small` + SSM/TTT/mémoire | 551.3 ms, 1 061 Mio | 66.1 ms, 908 Mio | ×8.3 |
+| GPU, décodage `small` | 8.47 ms/token | 2.32 ms/token | ×3.7 |
+| GPU, décodage `small` + SSM/TTT/mémoire | 15.66 ms/token | 3.39 ms/token | ×4.6 |
+| GPU, Gated DeltaNet / TTT / mémoire épisodique, avant + arrière | 3.0 / 51.5 / 75.9 ms | 1.1 / 1.2 / 1.5 ms | ×2.8 / ×42 / ×49 |
+| CPU, pas d'entraînement `small` | 314.5 ms | 294.7 ms | ×1.07 |
+| CPU, décodage `small` | 9.55 ms/token | 8.25 ms/token | ×1.16 |
+
+Hors banc : décodage du preset `hyper` 303 → 77 ms par token ; pas d'entraînement par la CLI 53.0 → 44.8 ms (AdamW), 141 → 74 ms (Muon) ; attention longue des options `hyper` à 2 048 tokens 383 → 203 ms et 2 428 → 766 Mio.
+
+
 Mesures de `tools/benchmark_hotpaths.py`, médianes après échauffement : preset `small`, lot de 8, 96 tokens, 64 tokens générés, 6 threads CPU, RTX 3060 Ti, PyTorch 2.15. Chaque valeur est la meilleure de deux exécutions alternées des deux versions dans la même session. Les données brutes sont dans [audit-hotpaths-before.json](artifacts/audit-hotpaths-before.json) et [audit-hotpaths-after.json](artifacts/audit-hotpaths-after.json).
 
 | Mesure (GPU) | Avant | Après | Gain |
