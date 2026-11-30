@@ -1,8 +1,14 @@
 """Disponibilité de Triton pour les noyaux CUDA de Blue."""
 
+import os
 import warnings
 
 import torch
+
+# Triton 3.10 désactivera par défaut la contraction FMA (« FP fusion ») et Triton 3.9 avertit à chaque
+# processus. Fixer explicitement la valeur actuelle garde les mêmes résultats numériques pour nos noyaux
+# d'une version à l'autre (une valeur choisie par l'utilisateur est respectée).
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
 try:
     import triton
