@@ -122,11 +122,14 @@ def _routed_experts(tokens, experts, selected, weights, n_experts):
     slots = count * top_k
     flat_selected = selected.reshape(-1).contiguous()
     activation = torch.empty(slots, hidden, device=tokens.device, dtype=torch.float32)
-    _expert_up_kernel[(slots, triton.cdiv(hidden, 32))](
+    # Blocs étroits et longs, 2 warps : plus de programmes pour lire les poids (seul coût de ces noyaux).
+    # Mesuré, D=768, H=2048, BF16, 2 créneaux : montée 76 -> 34 µs, descente 51 -> 17 µs ; D=256, H=512,
+    # FP32, 16 créneaux : 49 -> 20 µs et 25 -> 11 µs.
+    _expert_up_kernel[(slots, triton.cdiv(hidden, 8))](
         x, flat_selected, up_table, coefficients, activation, dim, hidden, top_k,
-        n_experts, kan_degree, BH=32, BD=128, KAN=bool(kan_degree), num_warps=4)
+        n_experts, kan_degree, BH=8, BD=256, KAN=bool(kan_degree), num_warps=2)
     out = torch.empty(slots, dim, device=tokens.device, dtype=dtype)
-    _expert_down_kernel[(slots, triton.cdiv(dim, 32))](
+    _expert_down_kernel[(slots, triton.cdiv(dim, 8))](
         activation, flat_selected, weights.reshape(-1).float().contiguous(), _pointer_table(down, tokens.device),
-        out, dim, hidden, n_experts, BD=32, BH=128, num_warps=4)
+        out, dim, hidden, n_experts, BD=8, BH=512, num_warps=2)
     return out.view(count, top_k, dim).sum(1)
