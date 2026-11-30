@@ -549,8 +549,9 @@ class GroupedQueryAttention(nn.Module):
 
         return rotate(self.q_norm(q)), rotate(self.k_norm(k.transpose(1, 2))), v.transpose(1, 2)
 
-    def _decode_attend(self, q, k, v, valid, cache, offset, use_cache):
-        """Suite de ``forward`` pour un token sur le chemin rapide : cache, masque de fenêtre, SDPA, sortie."""
+    def _decode_attend(self, q, k, v, valid, cache, offset, use_cache, *, project=True):
+        """Suite de ``forward`` pour un token sur le chemin rapide : cache, masque de fenêtre, SDPA, sortie
+        (avant projection de sortie si ``project`` est faux : elle est alors rejouée dans le graphe suivant)."""
         b = q.size(0)
         cache_k = torch.cat((cache.key, k), -2)
         cache_v = torch.cat((cache.value, v), -2)
@@ -570,7 +571,9 @@ class GroupedQueryAttention(nn.Module):
             begin = seq_k - (self.window - 1)
             cache_k, cache_v = cache_k[:, :, begin:].clone(), cache_v[:, :, begin:].clone()
             key_valid = key_valid[:, begin:].clone()
-        return self.out(y) * valid.unsqueeze(-1), (cache_k, cache_v, key_valid, None, None)
+        if project:
+            y = self.out(y) * valid.unsqueeze(-1)
+        return y, (cache_k, cache_v, key_valid, None, None)
 
     def _flex_plan(self, x, key_valid, t, seq_k, offset, start_pos):
         """Masque par blocs et modification des scores équivalents au masque dense et au biais d'oubli."""
@@ -1731,6 +1734,7 @@ class DecoderBlock(nn.Module):
                 position_shift=None, auxiliary=True, graph_slot=None):
         """graph_slot : emplacement de cache du passage (itérations latentes), qui distingue ses graphes de décodage."""
         h_post_res = None
+        project_attention = False  # Projection de sortie de l'attention laissée au graphe du mélange.
         graphs = _active_decode_graphs
         if (graphs is not None and cache is not None and x.size(1) == 1 and dense is True and position_shift is None
                 and self.hc_attn is None and x.dtype == torch.float32 and self.attn._plain_decode()):
@@ -1742,7 +1746,8 @@ class DecoderBlock(nn.Module):
             h, q, k, v = graphs.run((id(self), graph_slot, "attention_inputs"), self._decode_attention_inputs,
                                     (x, positions), (rope._tables[4],))
             attention, (k, v, key_valid, v_first, q_first) = self.attn._decode_attend(q, k, v, valid, cache, offset,
-                                                                                      use_cache)
+                                                                                      use_cache, project=False)
+            project_attention = True
         else:
             if self.hc_attn is not None:
                 if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
@@ -1765,11 +1770,13 @@ class DecoderBlock(nn.Module):
             h_post, h_res = h_post_res
         if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
             x, conv_state, ssm_state, ttt_state = graphs.run(
-                (id(self), graph_slot, "mix"), self._mix, (x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res),
-                (), keep=(1, 2, 3), dense=dense)
+                (id(self), graph_slot, "mix", project_attention), self._mix,
+                (x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res),
+                (), keep=(1, 2, 3), dense=dense, project_attention=project_attention)
         else:
             x, conv_state, ssm_state, ttt_state = self._mix(
-                x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, dense=dense)
+                x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, dense=dense,
+                project_attention=project_attention)
         if cache is not None and cache.context_key is not None:
             context_kv = cache.context_key, cache.context_value
         else:
@@ -1793,8 +1800,12 @@ class DecoderBlock(nn.Module):
         h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
         return self.norm1(self.hc_attn.combine_input(x, h_pre)), h_post, h_res
 
-    def _mix(self, x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, *, dense=None):
-        """Convolution, branches récurrentes et résidu de la première moitié du bloc."""
+    def _mix(self, x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, *, dense=None,
+             project_attention=False):
+        """Convolution, branches récurrentes et résidu de la première moitié du bloc (``project_attention`` :
+        ``attention`` est encore la sortie des têtes, avant la projection de sortie)."""
+        if project_attention:
+            attention = self.attn.out(attention) * valid.unsqueeze(-1)
         local, conv_state = self.conv(h, valid, conv_prev)
         if self.mixer_router is not None:
             m_attn, m_conv, m_ssm, m_ttt = (2.0 * torch.sigmoid(self.mixer_router(h))).to(attention.dtype).chunk(4, dim=-1)
