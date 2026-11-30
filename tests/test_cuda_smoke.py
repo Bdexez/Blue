@@ -247,9 +247,12 @@ class TritonEpisodicMemoryTests(unittest.TestCase):
         import blue.memory_triton as memory_triton
         if memory_triton.triton is None:
             self.skipTest("Triton indisponible")
-        # État en registres (petites mémoires), puis tête par tête en mémoire globale (grandes mémoires).
-        for limit in (memory_triton.REGISTER_LIMIT, 0):
-            with self.subTest(register_limit=limit), mock.patch.object(memory_triton, "REGISTER_LIMIT", limit):
+        # État en registres (petites mémoires), puis en mémoire globale (grandes mémoires), parcouru par groupes
+        # couvrant toutes les têtes, de deux têtes (dernier groupe incomplet pour 3 têtes) ou d'une tête.
+        for limit, group in ((memory_triton.REGISTER_LIMIT, None), (0, memory_triton.GROUP_ELEMENTS), (0, 256), (0, 128)):
+            with self.subTest(register_limit=limit, group_elements=group), \
+                    mock.patch.object(memory_triton, "REGISTER_LIMIT", limit), \
+                    mock.patch.object(memory_triton, "GROUP_ELEMENTS", group or memory_triton.GROUP_ELEMENTS):
                 self._compare_with_loop()
 
     def _compare_with_loop(self):
