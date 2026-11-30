@@ -766,9 +766,10 @@ class GroupedQueryAttention(nn.Module):
                 and not torch.is_autocast_enabled(x.device.type)):
             # Décodage : projections et sortie, de formes fixes, rejouées en CUDA graphs (positions RoPE lues
             # dans un tenseur) ; cache, masques et attention, de taille variable, exécutés normalement.
-            # Tables à la longueur maximale dès le premier pas : agrandies en cours de génération, elles
-            # changeraient d'adresse et forceraient une nouvelle capture (et sa mémoire) à chaque doublement.
-            self.rope._phase_tables(0, max(offset + 1, self.rope.max_seq_len), x.device, x.dtype)
+            # Tables agrandies par doublement : chaque agrandissement (nouvelle adresse) provoque une nouvelle
+            # capture, sans mémoire supplémentaire durable (mémoire commune des graphes). Les dimensionner d'emblée
+            # à max_seq_len coûterait des tables entières par couche (titan : environ 640 Mio).
+            self.rope._phase_tables(0, offset + 1, x.device, x.dtype)
             positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
             q, q1, q2, cache_k, cache_v, v_first, q_first = graphs.run(
                 (id(self), graph_slot, "project"), self._project_graphed, (x, positions, v0, q0),
