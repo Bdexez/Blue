@@ -642,8 +642,13 @@ class DecodeGraphTests(unittest.TestCase):
 
         # Branches récurrentes, routage en profondeur, puis hyper-connexions (flux résiduels multiples). Les
         # graphes d'un modèle sont conservés d'un appel à l'autre : seul le premier sous-test capture.
+        # Puis l'attention de hyper (MLA, différentielle, puits, oubli, soft-capping, portes, NSA), dont
+        # projections et sortie sont rejouées en graphes autour du cœur exécuté normalement.
         for changes in ({"ssm_state_dim": 8, "ttt_state_dim": 8}, {"depth_routing_capacity": 0.6},
-                        {"residual_streams": 4, "latent_reasoning_steps": 2}):
+                        {"residual_streams": 4, "latent_reasoning_steps": 2},
+                        {"kv_lora_rank": 16, "differential_attention": True, "attention_sinks": 2,
+                         "forgetting_attention": True, "attn_logit_softcap": 30.0, "gated_value_attention": True,
+                         "head_confidence_gate": True, "nsa_block_size": 4, "value_residual": True}):
             captured_once = []
             torch.manual_seed(0)
             model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()

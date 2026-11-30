@@ -187,8 +187,23 @@ class RotaryEmbedding(nn.Module):
             return (base / self.scaling_factor) * (1.0 - ramp) + base * ramp
         return base
 
-    def forward(self, x, offset=0, shift=None):
+    def forward(self, x, offset=0, shift=None, *, positions=None):
+        """``positions`` : tenseur [T] des positions absolues, lu à la place de ``offset`` (décodage rejoué en
+        CUDA graph, où un décalage Python serait figé) ; les tables doivent déjà couvrir ces positions."""
         # [B, H, T, D] ; phases calculées en fp32, même en précision mixte.
+        if positions is not None:
+            if shift is not None:
+                raise ValueError("positions et shift sont exclusifs")
+            self._phase_tables(0, 1, x.device, x.dtype)  # Tables du dtype de x, déjà agrandies par l'appelant.
+            _, _, cos_table, sin_table, rotation = self._tables
+            if rotation is not None:
+                pairs = x.reshape(*x.shape[:-1], -1, 2)
+                if pairs.stride(-1) == 1 and pairs.storage_offset() % 2 == 0 and all(
+                        stride % 2 == 0 for stride in pairs.stride()[:-1]):
+                    return torch.view_as_real(torch.view_as_complex(pairs) * rotation[positions]).flatten(-2)
+            cos, sin = cos_table[positions], sin_table[positions]
+            even, odd = x[..., 0::2], x[..., 1::2]
+            return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
         if x.dtype == torch.float32:
             pairs = x.reshape(*x.shape[:-1], -1, 2)
             if pairs.stride(-1) == 1 and pairs.storage_offset() % 2 == 0 and all(
@@ -617,13 +632,17 @@ class GroupedQueryAttention(nn.Module):
             warnings.warn(f"FlexAttention indisponible, attention dense utilisée : {exc}", RuntimeWarning)
             return self._forward(*args, **kwargs)
 
-    def _forward(self, x, valid, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
-                 position_shift=None):
+    def _project(self, x, offset, position_shift, v0, q0, positions=None):
+        """Projections, normes, RoPE et échelles des requêtes, et entrées du cache pour les pas de ``x`` :
+        (q, q1, q2, clés, valeurs, v_first, q_first), q1 et q2 pour l'attention différentielle."""
         b, t, _ = x.shape
         v_first = q_first = None
+        q = q1 = q2 = None
 
         def rope(values, start):
-            return self.rope(values, start, position_shift)
+            if positions is None:
+                return self.rope(values, start, position_shift)
+            return self.rope(values, start, position_shift, positions=positions)
 
         q_proj = self.q(x)
         if self.qk_residual:
@@ -697,7 +716,8 @@ class GroupedQueryAttention(nn.Module):
 
         if self.pos_temp_alpha is not None:
             with torch.autocast(device_type=x.device.type, enabled=False):
-                pos = torch.arange(offset, offset + t, device=x.device, dtype=torch.float32)
+                pos = (torch.arange(offset, offset + t, device=x.device, dtype=torch.float32) if positions is None
+                       else positions.to(torch.float32))
                 if position_shift is None:
                     pos = pos.view(1, 1, t, 1)
                 else:
@@ -710,6 +730,45 @@ class GroupedQueryAttention(nn.Module):
                 q2 = q2 * q_scale.to(q2.dtype)
             else:
                 q = q * q_scale.to(q.dtype)
+
+        return q, q1, q2, cache_k, cache_v, v_first, q_first
+
+    def _project_graphed(self, x, positions, v0, q0, *tables):
+        """``_project`` d'un pas de décodage, positions lues dans un tenseur (tables RoPE en entrées fixes)."""
+        return self._project(x, 0, None, v0, q0, positions=positions)
+
+    def _finish(self, y, x, valid):
+        """Portes par tête, mélange des têtes, porte de sortie et projection de sortie."""
+        b, t, _ = x.shape
+        if self.head_gate_proj is not None:
+            h_conf = (2.0 * torch.sigmoid(self.head_gate_proj(x))).transpose(1, 2).unsqueeze(-1)
+            y = y * h_conf.to(y.dtype)
+        if self.head_mix is not None:
+            y = y + self.head_mix(y.transpose(1, 3)).transpose(1, 3)
+        y = y.transpose(1, 2).contiguous().view(b, t, -1)
+        if self.v_out_down is not None:
+            gate = torch.sigmoid(self.v_out_up(F.silu(self.v_out_down(x))))
+            y = y * gate.to(y.dtype)
+        return (self.out(y) * valid.unsqueeze(-1),)
+
+    def _forward(self, x, valid, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
+                 position_shift=None, graph_slot=None):
+        b, t, _ = x.shape
+        graphs = _active_decode_graphs
+        if (graphs is not None and cache is not None and t == 1 and position_shift is None
+                and not torch.is_autocast_enabled(x.device.type)):
+            # Décodage : projections et sortie, de formes fixes, rejouées en CUDA graphs (positions RoPE lues
+            # dans un tenseur) ; cache, masques et attention, de taille variable, exécutés normalement.
+            # Tables à la longueur maximale dès le premier pas : agrandies en cours de génération, elles
+            # changeraient d'adresse et forceraient une nouvelle capture (et sa mémoire) à chaque doublement.
+            self.rope._phase_tables(0, max(offset + 1, self.rope.max_seq_len), x.device, x.dtype)
+            positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
+            q, q1, q2, cache_k, cache_v, v_first, q_first = graphs.run(
+                (id(self), graph_slot, "project"), self._project_graphed, (x, positions, v0, q0),
+                self.rope._tables[2:])
+        else:
+            graphs = None
+            q, q1, q2, cache_k, cache_v, v_first, q_first = self._project(x, offset, position_shift, v0, q0)
 
         if cache is not None:
             cache_k = torch.cat((cache.key, cache_k), -2)
@@ -818,21 +877,16 @@ class GroupedQueryAttention(nn.Module):
         if self.nsa is not None:
             y = y + self.nsa(q_nsa_src, k_nsa_src, v_nsa_src, key_valid, offset=offset, start_pos=start_pos,
                              shift=position_shift)
-        if self.head_gate_proj is not None:
-            h_conf = (2.0 * torch.sigmoid(self.head_gate_proj(x))).transpose(1, 2).unsqueeze(-1)
-            y = y * h_conf.to(y.dtype)
-        if self.head_mix is not None:
-            y = y + self.head_mix(y.transpose(1, 3)).transpose(1, 3)
-        y = y.transpose(1, 2).contiguous().view(b, t, -1)
-        if self.v_out_down is not None:
-            gate = torch.sigmoid(self.v_out_up(F.silu(self.v_out_down(x))))
-            y = y * gate.to(y.dtype)
+        if graphs is not None:
+            out = graphs.run((id(self), graph_slot, "finish"), self._finish, (y, x, valid), ())[0]
+        else:
+            out = self._finish(y, x, valid)[0]
         if use_cache and self.window and seq_k > self.window - 1:
             begin = seq_k - (self.window - 1)
             # clone libère réellement le stockage du préremplissage, même avec B=H=1.
             cache_k, cache_v = cache_k[:, :, begin:].clone(), cache_v[:, :, begin:].clone()
             key_valid = key_valid[:, begin:].clone()
-        return self.out(y) * valid.unsqueeze(-1), (cache_k, cache_v, key_valid, v_first, q_first)
+        return out, (cache_k, cache_v, key_valid, v_first, q_first)
 
 
 class CrossAttention(nn.Module):
@@ -1697,7 +1751,7 @@ class DecoderBlock(nn.Module):
                 h = self.norm1(x)
             attention, (k, v, key_valid, v_first, q_first) = self.attn(
                 h, valid, offset=offset, cache=cache, use_cache=use_cache, v0=v0, q0=q0, dense=dense,
-                position_shift=position_shift,
+                position_shift=position_shift, graph_slot=graph_slot,
             )
         conv_prev, ssm_prev, ttt_prev = (None, None, None) if cache is None else (
             cache.conv_state, cache.ssm_state, cache.ttt_state)
