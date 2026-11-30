@@ -549,16 +549,21 @@ def _launch_sizes(slots, heads, head_dim):
     return rows, group, cols, 2 if size <= 512 else (4 if size <= 1024 else (8 if size <= 4096 else GROUP_WARPS))
 
 
-def _register_heads(slots, heads, head_dim):
-    """Largeur (puissance de deux) des têtes si tout l'état tient en registres, sinon 0 (tête par tête)."""
+def _register_heads(slots, heads, head_dim, decay):
+    """Largeur (puissance de deux) des têtes si tout l'état tient en registres, sinon 0 (groupes de têtes).
+    La relaxation vers ``init_slots`` double l'état gardé (états de départ, gradients accumulés) : limite
+    divisée par deux."""
     width = triton.next_power_of_2(heads)
     size = triton.next_power_of_2(slots) * width * triton.next_power_of_2(head_dim)
-    return width if size <= REGISTER_LIMIT else 0
+    return width if size <= (REGISTER_LIMIT // 2 if decay else REGISTER_LIMIT) else 0
 
 
-# Au-delà, l'état ne tient plus en registres : la version tête par tête devient aussi rapide
-# (M=16, D=512 : 11.7 contre 10.6 ms) puis meilleure. En deçà, 2.0 contre 6.5 ms (M=8, D=256).
-REGISTER_LIMIT = 4096
+# Au-delà, l'état ne tient plus en registres et la version par groupes de têtes devient meilleure
+# (M=32, D=512, 8 têtes, 512 pas : 41.1 contre 30.1 ms). En deçà, le noyau en registres l'emporte, sur 8 warps
+# (16 sont plus lents) : 8 192 valeurs, M=32, D=256, 8 têtes, 1 024 pas, 2 exemples : 21.8 contre 34.6 ms ;
+# M=16, D=512 : 23.8 contre 32.6 ms ; M=64, D=128, 4 têtes : 21.8 contre 27.0 ms. Avec relaxation
+# (``memory_decay``), 4 096 valeurs au plus : à 8 192, 59.8 contre 37.5 ms (registres débordés).
+REGISTER_LIMIT = 8192
 
 
 # Historique conservé pour la passe arrière (mémoire et projection à chaque pas, [B, T, M, 3D] en FP32) :
@@ -593,7 +598,7 @@ def _run_forward(q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem, p
     args = (q, v, vp, addr, gate, decay if has_decay else gate, mask if has_mask else gate, s_scale,
             init if has_decay else mem, pinit if has_decay else projection, mem, projection, out, mem_hist, p_hist,
             steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5)
-    width = _register_heads(slots, heads, head_dim)
+    width = _register_heads(slots, heads, head_dim, has_decay)
     if width:
         _mem_forward_reg_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save,
                                           BM=triton.next_power_of_2(slots), BH=width,
@@ -625,7 +630,7 @@ def _run_backward(q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem0,
             d_q, d_v, d_vp, d_addr, d_gate, d_decay if has_decay else d_gate, d_s,
             d_init if has_decay else d_mem_work, d_pinit if has_decay else d_p_work,
             steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5)
-    width = _register_heads(slots, heads, head_dim)
+    width = _register_heads(slots, heads, head_dim, has_decay)
     if width:
         _mem_backward_reg_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask,
                                            BM=triton.next_power_of_2(slots), BH=width,
