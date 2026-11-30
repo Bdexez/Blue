@@ -385,7 +385,10 @@ if triton is not None:
                 tl.store(mem_hist_ptr + step * M * D + mem_off, mem, mask=block)
                 tl.store(p_hist_ptr + step * M * 2 * D + p_off, pk, mask=block)
                 tl.store(p_hist_ptr + step * M * 2 * D + D + p_off, pv, mask=block)
+        # État final (mémoire et projection), repris par la tranche suivante quand la séquence est découpée.
         tl.store(mem_ptr + b * M * D + mem_off, mem, mask=block)
+        tl.store(p_ptr + b * M * 2 * D + p_off, pk, mask=block)
+        tl.store(p_ptr + b * M * 2 * D + D + p_off, pv, mask=block)
 
     @triton.jit
     def _mem_backward_reg_kernel(q_ptr, v_ptr, vp_ptr, addr_ptr, gate_ptr, decay_ptr, mask_ptr, s_ptr,
@@ -558,68 +561,151 @@ def _register_heads(slots, heads, head_dim):
 REGISTER_LIMIT = 4096
 
 
+# Historique conservé pour la passe arrière (mémoire et projection à chaque pas, [B, T, M, 3D] en FP32) :
+# au-delà de cette taille, la séquence est traitée par tranches. La passe avant ne garde que l'état au début
+# de chaque tranche ; la passe arrière refait chaque tranche avec son historique, puis la parcourt à rebours.
+HISTORY_LIMIT = 2**30
+
+
+def _chunk_steps(batch, steps, slots, dim):
+    """Pas par tranche : toute la séquence si son historique tient sous HISTORY_LIMIT, sinon le moins de
+    tranches égales possible."""
+    total = batch * slots * 3 * dim * 4 * steps
+    if total <= HISTORY_LIMIT:
+        return steps
+    return -(-steps // -(-total // HISTORY_LIMIT))
+
+
+def _sliced(value, start, end):
+    """Pas [start, end[ d'une entrée [B, T, ...] (ou None), contigus pour les noyaux."""
+    return None if value is None else value[:, start:end].contiguous()
+
+
+def _run_forward(q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem, projection, heads, rms_eps, save):
+    """Noyau avant sur des pas contigus ; ``mem`` et ``projection`` sont mis à jour sur place."""
+    batch, steps, dim = v.shape
+    slots = mem.size(1)
+    head_dim = dim // heads
+    out = v.new_empty(batch, steps, dim)
+    mem_hist = v.new_empty(batch, steps, slots, dim) if save else out
+    p_hist = v.new_empty(batch, steps, slots, 2 * dim) if save else out
+    has_decay, has_mask = decay is not None, mask is not None
+    args = (q, v, vp, addr, gate, decay if has_decay else gate, mask if has_mask else gate, s_scale,
+            init if has_decay else mem, pinit if has_decay else projection, mem, projection, out, mem_hist, p_hist,
+            steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5)
+    width = _register_heads(slots, heads, head_dim)
+    if width:
+        _mem_forward_reg_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save,
+                                          BM=triton.next_power_of_2(slots), BH=width,
+                                          BD=triton.next_power_of_2(head_dim), num_warps=8)
+    else:
+        rows, group, cols, warps = _launch_sizes(slots, heads, head_dim)
+        _mem_forward_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save, BM=rows,
+                                      HG=group, BD=cols, num_warps=warps)
+    return out, mem_hist, p_hist
+
+
+def _run_backward(q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem0, p0, mem_hist, p_hist,
+                  d_out, d_mem_work, d_p_work, heads, rms_eps):
+    """Noyau arrière sur des pas contigus. ``d_mem_work`` et ``d_p_work`` (gradients après le dernier pas)
+    deviennent sur place ceux de l'état initial ; renvoie les gradients des entrées de ces pas."""
+    batch, steps, dim = v.shape
+    slots = mem0.size(1)
+    head_dim = dim // heads
+    has_decay, has_mask = decay is not None, mask is not None
+    d_q, d_v, d_vp = torch.empty_like(q), torch.empty_like(v), torch.empty_like(vp)
+    d_addr, d_gate = torch.empty_like(addr), torch.empty_like(gate)
+    d_decay = torch.empty_like(decay) if has_decay else None
+    d_s = v.new_empty(batch)
+    d_init = v.new_zeros(batch, slots, dim) if has_decay else None
+    d_pinit = v.new_zeros(batch, slots, 2 * dim) if has_decay else None
+    args = (q, v, vp, addr, gate, decay if has_decay else gate, mask if has_mask else gate, s_scale,
+            init if has_decay else mem0, pinit if has_decay else p0, mem0, p0, mem_hist, p_hist,
+            d_out, d_mem_work, d_p_work,
+            d_q, d_v, d_vp, d_addr, d_gate, d_decay if has_decay else d_gate, d_s,
+            d_init if has_decay else d_mem_work, d_pinit if has_decay else d_p_work,
+            steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5)
+    width = _register_heads(slots, heads, head_dim)
+    if width:
+        _mem_backward_reg_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask,
+                                           BM=triton.next_power_of_2(slots), BH=width,
+                                           BD=triton.next_power_of_2(head_dim), num_warps=8)
+    else:
+        rows, group, cols, warps = _launch_sizes(slots, heads, head_dim)
+        _mem_backward_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, BM=rows,
+                                       HG=group, BD=cols, num_warps=warps)
+    return d_q, d_v, d_vp, d_addr, d_gate, d_decay, d_s, d_init, d_pinit
+
+
 class _MemoryRecurrence(torch.autograd.Function):
     """Lectures r_t [B, T, D] et mémoire finale [B, M, D]."""
 
     @staticmethod
     def forward(ctx, q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem0, p0, heads, rms_eps):
         batch, steps, dim = v.shape
-        slots = mem0.size(1)
-        head_dim = dim // heads
-        rows, group, cols, warps = _launch_sizes(slots, heads, head_dim)
         save = any(ctx.needs_input_grad)
+        chunk = _chunk_steps(batch, steps, mem0.size(1), dim) if save else steps
+        mem, projection = mem0.clone(), p0.clone()
+        ctx.heads, ctx.rms_eps, ctx.chunk = heads, rms_eps, chunk
+        steps_inputs = (q, v, vp, addr, gate, decay, mask)
+        if chunk >= steps:
+            out, mem_hist, p_hist = _run_forward(*steps_inputs, s_scale, init, pinit, mem, projection,
+                                                 heads, rms_eps, save)
+            if save:
+                ctx.save_for_backward(*steps_inputs, s_scale, init, pinit, mem0, p0, mem_hist, p_hist)
+            return out, mem
+        # Par tranches : état au début de chacune, sans historique.
         out = v.new_empty(batch, steps, dim)
-        mem = mem0.clone()
-        projection = p0.clone()
-        mem_hist = v.new_empty(batch, steps, slots, dim) if save else out
-        p_hist = v.new_empty(batch, steps, slots, 2 * dim) if save else out
-        has_decay, has_mask = decay is not None, mask is not None
-        args = (q, v, vp, addr, gate, decay if has_decay else gate, mask if has_mask else gate, s_scale,
-                init if has_decay else mem0, pinit if has_decay else p0, mem, projection, out, mem_hist, p_hist,
-                steps, slots, dim, heads, head_dim, rms_eps, dim ** -0.5)
-        width = _register_heads(slots, heads, head_dim)
-        if width:
-            _mem_forward_reg_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save, BM=rows,
-                                              BH=width, BD=cols, num_warps=8)
-        else:
-            _mem_forward_kernel[(batch,)](*args, HAS_DECAY=has_decay, HAS_MASK=has_mask, SAVE=save, BM=rows,
-                                          HG=group, BD=cols, num_warps=warps)
-        ctx.heads, ctx.rms_eps = heads, rms_eps
-        ctx.has_decay, ctx.has_mask = has_decay, has_mask
-        if save:
-            ctx.save_for_backward(q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem0, p0, mem_hist, p_hist)
+        starts_mem, starts_p = [], []
+        for start in range(0, steps, chunk):
+            end = min(start + chunk, steps)
+            starts_mem.append(mem.clone())
+            starts_p.append(projection.clone())
+            out[:, start:end] = _run_forward(*(_sliced(x, start, end) for x in steps_inputs), s_scale, init, pinit,
+                                             mem, projection, heads, rms_eps, False)[0]
+        ctx.save_for_backward(*steps_inputs, s_scale, init, pinit, torch.stack(starts_mem), torch.stack(starts_p))
         return out, mem
 
     @staticmethod
     @once_differentiable  # Noyaux non différentiables : dérivée seconde refusée, pas fausse.
     def backward(ctx, d_out, d_mem):
-        q, v, vp, addr, gate, decay, mask, s_scale, init, pinit, mem0, p0, mem_hist, p_hist = ctx.saved_tensors
-        batch, steps, dim = v.shape
-        slots = mem0.size(1)
-        heads = ctx.heads
-        rows, group, cols, warps = _launch_sizes(slots, heads, dim // heads)
+        saved = ctx.saved_tensors
+        steps_inputs, (s_scale, init, pinit) = saved[:7], saved[7:10]
+        q, v, vp, addr, gate, decay, _ = steps_inputs
+        steps = v.size(1)
         d_out = torch.zeros_like(v) if d_out is None else d_out.contiguous()
-        d_mem_work = torch.zeros_like(mem0) if d_mem is None else d_mem.contiguous().clone()
-        d_p_work = torch.zeros_like(p0)
-        d_q, d_v, d_vp = torch.empty_like(q), torch.empty_like(v), torch.empty_like(vp)
-        d_addr, d_gate = torch.empty_like(addr), torch.empty_like(gate)
-        d_decay = torch.empty_like(decay) if ctx.has_decay else None
-        d_s = v.new_empty(batch)
-        d_init = v.new_zeros(batch, slots, dim) if ctx.has_decay else None
-        d_pinit = v.new_zeros(batch, slots, 2 * dim) if ctx.has_decay else None
-        args = (q, v, vp, addr, gate, decay if ctx.has_decay else gate, mask if ctx.has_mask else gate, s_scale,
-                init if ctx.has_decay else mem0, pinit if ctx.has_decay else p0, mem0, p0, mem_hist, p_hist,
-                d_out, d_mem_work, d_p_work,
-                d_q, d_v, d_vp, d_addr, d_gate, d_decay if ctx.has_decay else d_gate, d_s,
-                d_init if ctx.has_decay else d_mem_work, d_pinit if ctx.has_decay else d_p_work,
-                steps, slots, dim, heads, dim // heads, ctx.rms_eps, dim ** -0.5)
-        width = _register_heads(slots, heads, dim // heads)
-        if width:
-            _mem_backward_reg_kernel[(batch,)](*args, HAS_DECAY=ctx.has_decay, HAS_MASK=ctx.has_mask, BM=rows,
-                                               BH=width, BD=cols, num_warps=8)
+        d_mem_work = v.new_zeros(saved[10].shape[-3:]) if d_mem is None else d_mem.contiguous().clone()
+        if ctx.chunk >= steps:
+            mem0, p0, mem_hist, p_hist = saved[10:]
+            d_p_work = torch.zeros_like(p0)
+            d_q, d_v, d_vp, d_addr, d_gate, d_decay, d_s, d_init, d_pinit = _run_backward(
+                *steps_inputs, s_scale, init, pinit, mem0, p0, mem_hist, p_hist, d_out, d_mem_work, d_p_work,
+                ctx.heads, ctx.rms_eps)
         else:
-            _mem_backward_kernel[(batch,)](*args, HAS_DECAY=ctx.has_decay, HAS_MASK=ctx.has_mask, BM=rows,
-                                           HG=group, BD=cols, num_warps=warps)
+            starts_mem, starts_p = saved[10:]
+            d_p_work = torch.zeros_like(starts_p[0])
+            grads = [torch.empty_like(x) if x is not None else None for x in (q, v, vp, addr, gate, decay)]
+            d_s = v.new_zeros(v.size(0))
+            d_init = d_pinit = None
+            chunks = list(range(0, steps, ctx.chunk))
+            for index in reversed(range(len(chunks))):
+                start, end = chunks[index], min(chunks[index] + ctx.chunk, steps)
+                inputs = [_sliced(x, start, end) for x in steps_inputs]
+                mem0, p0 = starts_mem[index], starts_p[index]
+                # Tranche refaite avec son historique, puis parcourue à rebours.
+                _, mem_hist, p_hist = _run_forward(*inputs, s_scale, init, pinit, mem0.clone(), p0.clone(),
+                                                   ctx.heads, ctx.rms_eps, True)
+                part = _run_backward(*inputs, s_scale, init, pinit, mem0, p0, mem_hist, p_hist,
+                                     d_out[:, start:end].contiguous(), d_mem_work, d_p_work, ctx.heads, ctx.rms_eps)
+                for grad, value in zip(grads, part[:6]):
+                    if grad is not None:
+                        grad[:, start:end] = value
+                d_s += part[6]
+                if part[7] is not None:
+                    d_init = part[7] if d_init is None else d_init + part[7]
+                    d_pinit = part[8] if d_pinit is None else d_pinit + part[8]
+                del mem_hist, p_hist, part  # Libérés avant l'historique de la tranche suivante.
+            d_q, d_v, d_vp, d_addr, d_gate, d_decay = grads
         return (d_q, d_v, d_vp, d_addr, d_gate, d_decay, None, d_s.sum().view_as(s_scale),
                 None if d_init is None else d_init.sum(0), None if d_pinit is None else d_pinit.sum(0),
                 d_mem_work, d_p_work, None, None)
