@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 from dataclasses import dataclass
 import functools
@@ -130,7 +131,10 @@ def _with_decode_graphs(method):
             graphs = stored[1]
         # Nouvelles captures amorties seulement sur des générations assez longues.
         allow_capture = kwargs.get("max_new_tokens", 64) >= blue_modules.DECODE_GRAPH_MIN_TOKENS
-        with blue_modules.decode_graphs(enabled, graphs, allow_capture=allow_capture):
+        # Captures, mémoire commune et flux d'échauffement sur le GPU du modèle (--device cuda:1), pas sur le
+        # GPU courant : sinon les captures échoueraient et le décodage retomberait sur l'exécution normale.
+        device = torch.cuda.device(input_ids.device) if enabled else contextlib.nullcontext()
+        with device, blue_modules.decode_graphs(enabled, graphs, allow_capture=allow_capture):
             return method(self, input_ids, *args, **kwargs)
     return wrapper
 
