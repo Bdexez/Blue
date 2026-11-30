@@ -476,6 +476,8 @@ class TritonDeltaNetTests(unittest.TestCase):
         return out, final, grads
 
     def test_triton_recurrence_matches_pytorch(self):
+        from unittest import mock
+        from blue import ssm_triton
         from blue.modules import RMSNorm
         from blue.ssm import GatedDeltaNet
         from blue.ssm_triton import triton
@@ -501,14 +503,21 @@ class TritonDeltaNetTests(unittest.TestCase):
                             if with_state:
                                 state = torch.randn(3, heads, state_dim, d_model // heads, device="cuda") * 0.3
                             reference = self._run(layer, x, valid, state, False)
-                            fused = self._run(layer, x, valid, state, True)
-                            for value, expected in zip(fused[:2], reference[:2]):
-                                torch.testing.assert_close(value, expected, rtol=0.0,
-                                                           atol=1e-5 * expected.abs().max().item())
-                            self.assertEqual(set(fused[2]), set(reference[2]))
-                            for name, grad in reference[2].items():
-                                torch.testing.assert_close(fused[2][name], grad, rtol=0.0,
-                                                           atol=1e-4 * grad.abs().max().item(), msg=name)
+                            # Colonnes de l'état réparties sur plusieurs programmes (découpage par défaut ici),
+                            # puis un seul bloc de colonnes par programme.
+                            for whole in (False, True):
+                                launch = ((lambda bh, k, v, device: (triton.next_power_of_2(k),
+                                                                     triton.next_power_of_2(v), 1, 1))
+                                          if whole else ssm_triton._launch)
+                                with mock.patch.object(ssm_triton, "_launch", launch):
+                                    fused = self._run(layer, x, valid, state, True)
+                                for value, expected in zip(fused[:2], reference[:2]):
+                                    torch.testing.assert_close(value, expected, rtol=0.0,
+                                                               atol=1e-5 * expected.abs().max().item())
+                                self.assertEqual(set(fused[2]), set(reference[2]))
+                                for name, grad in reference[2].items():
+                                    torch.testing.assert_close(fused[2][name], grad, rtol=0.0,
+                                                               atol=1e-4 * grad.abs().max().item(), msg=name)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")

@@ -10,6 +10,11 @@ registres :
 (positions masquées : état inchangé, sortie nulle). La passe avant conserve l'état tous les
 CHUNK pas ; la passe arrière refait chaque tranche depuis son point de reprise, range ses
 états dans un espace de travail, puis la parcourt à rebours.
+
+Les colonnes de S évoluent indépendamment (delta, sortie et gradient de l'état sont calculés
+colonne par colonne) : quand il y a peu de couples (exemple, tête) pour occuper le GPU, chaque
+programme ne traite qu'un bloc de colonnes. Seuls dq, dk, dalpha et dbeta somment sur toutes
+les colonnes : chaque bloc écrit sa part, additionnée ensuite (ordre fixe, déterministe).
 """
 
 import torch
@@ -39,7 +44,7 @@ if triton is not None:
                               BK: tl.constexpr, BV: tl.constexpr):
         pid = tl.program_id(0).to(tl.int64)
         rows = tl.arange(0, BK)
-        cols = tl.arange(0, BV)
+        cols = tl.program_id(1) * BV + tl.arange(0, BV)
         rmask = rows < K
         cmask = cols < V
         block = rmask[:, None] & cmask[None, :]
@@ -69,12 +74,13 @@ if triton is not None:
     @triton.jit
     def _delta_backward_kernel(q_ptr, k_ptr, v_ptr, alpha_ptr, beta_ptr, mask_ptr, checkpoint_ptr, work_ptr,
                                dout_ptr, dfinal_ptr, dq_ptr, dk_ptr, dv_ptr, dalpha_ptr, dbeta_ptr, ds0_ptr,
-                               T, K, V, N_CHUNKS,
+                               T, K, V, N_CHUNKS, BH,
                                HAS_MASK: tl.constexpr, CHUNK_SIZE: tl.constexpr,
                                BK: tl.constexpr, BV: tl.constexpr):
         pid = tl.program_id(0).to(tl.int64)
+        part = tl.program_id(1).to(tl.int64)
         rows = tl.arange(0, BK)
-        cols = tl.arange(0, BV)
+        cols = part * BV + tl.arange(0, BV)
         rmask = rows < K
         cmask = cols < V
         block = rmask[:, None] & cmask[None, :]
@@ -118,7 +124,9 @@ if triton is not None:
                     active = i >= 0  # Toujours vrai, sous forme de tenseur.
                 d_out = tl.where(active, d_out, 0.0)
                 # o = S_tᵀ q.
-                tl.store(dq_ptr + step * K + rows, tl.sum(current * d_out[None, :], axis=1), mask=rmask)
+                # dq, dk, dalpha, dbeta : part de ce bloc de colonnes (bloc ``part`` des tampons partiels).
+                tl.store(dq_ptr + (part * BH * T) * K + step * K + rows, tl.sum(current * d_out[None, :], axis=1),
+                         mask=rmask)
                 d_state += query[:, None] * d_out[None, :]
                 # S_t = D + k deltaᵀ, delta = beta (v - Dᵀ k), D = alpha S_{t-1}.
                 decayed = alpha * previous
@@ -132,19 +140,25 @@ if triton is not None:
                 d_decayed = d_state + key[:, None] * d_predicted[None, :]
                 d_key += tl.sum(decayed * d_predicted[None, :], axis=1)
                 d_alpha = tl.sum(tl.sum(previous * d_decayed, axis=1), axis=0)
-                tl.store(dk_ptr + step * K + rows, tl.where(active, d_key, 0.0), mask=rmask)
+                tl.store(dk_ptr + (part * BH * T) * K + step * K + rows, tl.where(active, d_key, 0.0), mask=rmask)
                 tl.store(dv_ptr + step * V + cols, tl.where(active, d_value, 0.0), mask=cmask)
-                tl.store(dalpha_ptr + step, tl.where(active, d_alpha, 0.0))
-                tl.store(dbeta_ptr + step, tl.where(active, d_beta, 0.0))
+                tl.store(dalpha_ptr + part * BH * T + step, tl.where(active, d_alpha, 0.0))
+                tl.store(dbeta_ptr + part * BH * T + step, tl.where(active, d_beta, 0.0))
                 d_state = tl.where(active, alpha * d_decayed, d_state)
             tl.debug_barrier()
         tl.store(ds0_ptr + pid * K * V + offsets, d_state, mask=block)
 
 
-def _launch(k_dim, v_dim):
+def _launch(bh, k_dim, v_dim, device):
+    """Taille des blocs (lignes, colonnes), nombre de blocs de colonnes et de warps."""
     rows, cols = triton.next_power_of_2(k_dim), triton.next_power_of_2(v_dim)
+    # Couper les colonnes en blocs (8 au moins) tant que les programmes n'occupent pas deux fois les
+    # multiprocesseurs. Mesuré, état 32 × 64, 12 têtes, avant + arrière : 38.5 -> 31.4 ms (8 192 pas).
+    target = 2 * torch.cuda.get_device_properties(device).multi_processor_count
+    while cols > 8 and bh * triton.cdiv(v_dim, cols) < target:
+        cols //= 2
     # Mesuré : 1 warp pour un état 16 × 32 ; 2 warps pour 32 × 64 (4 096 pas : 19.6 ms contre 21.1 avec 4).
-    return rows, cols, 1 if rows * cols <= 512 else 2
+    return rows, cols, triton.cdiv(v_dim, cols), 1 if rows * cols <= 512 else 2
 
 
 class _DeltaRecurrence(torch.autograd.Function):
@@ -154,13 +168,13 @@ class _DeltaRecurrence(torch.autograd.Function):
     def forward(ctx, q, k, v, alpha, beta, mask, s0):
         bh, steps, k_dim = k.shape
         v_dim = v.size(-1)
-        rows, cols, warps = _launch(k_dim, v_dim)
+        rows, cols, parts, warps = _launch(bh, k_dim, v_dim, v.device)
         chunks = triton.cdiv(steps, CHUNK)
         save = any(ctx.needs_input_grad)
         out = v.new_empty(bh, steps, v_dim)
         final = s0.new_empty(s0.shape)
         checkpoints = s0.new_empty(bh, chunks, k_dim, v_dim) if save else final
-        _delta_forward_kernel[(bh,)](q, k, v, alpha, beta, mask if mask is not None else alpha, s0, out, checkpoints,
+        _delta_forward_kernel[(bh, parts)](q, k, v, alpha, beta, mask if mask is not None else alpha, s0, out, checkpoints,
                                      final, steps, k_dim, v_dim, chunks, HAS_MASK=mask is not None, SAVE=save,
                                      CHUNK_SIZE=CHUNK, BK=rows, BV=cols, num_warps=warps)
         if save:
@@ -174,18 +188,22 @@ class _DeltaRecurrence(torch.autograd.Function):
         q, k, v, alpha, beta, mask, checkpoints = ctx.saved_tensors
         bh, steps, k_dim = k.shape
         v_dim = v.size(-1)
-        rows, cols, warps = _launch(k_dim, v_dim)
+        rows, cols, parts, warps = _launch(bh, k_dim, v_dim, v.device)
         d_out = torch.zeros_like(v) if d_out is None else d_out.contiguous()
         d_final = checkpoints.new_zeros(bh, k_dim, v_dim) if d_final is None else d_final.contiguous()
         work = checkpoints.new_empty(bh, CHUNK + 1, k_dim, v_dim)
-        d_q, d_k, d_v = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-        d_alpha, d_beta = torch.empty_like(alpha), torch.empty_like(beta)
+        # Une part de dq, dk, dalpha, dbeta par bloc de colonnes, additionnées ensuite.
+        d_q, d_k = q.new_empty(parts, *q.shape), k.new_empty(parts, *k.shape)
+        d_alpha, d_beta = alpha.new_empty(parts, *alpha.shape), beta.new_empty(parts, *beta.shape)
+        d_v = torch.empty_like(v)
         d_s0 = torch.empty_like(d_final)
-        _delta_backward_kernel[(bh,)](q, k, v, alpha, beta, mask if ctx.has_mask else alpha, checkpoints, work,
-                                      d_out, d_final, d_q, d_k, d_v, d_alpha, d_beta, d_s0,
-                                      steps, k_dim, v_dim, checkpoints.size(1), HAS_MASK=ctx.has_mask,
-                                      CHUNK_SIZE=CHUNK, BK=rows, BV=cols, num_warps=warps)
-        return d_q, d_k, d_v, d_alpha, d_beta, None, d_s0
+        _delta_backward_kernel[(bh, parts)](q, k, v, alpha, beta, mask if ctx.has_mask else alpha, checkpoints, work,
+                                            d_out, d_final, d_q, d_k, d_v, d_alpha, d_beta, d_s0,
+                                            steps, k_dim, v_dim, checkpoints.size(1), bh, HAS_MASK=ctx.has_mask,
+                                            CHUNK_SIZE=CHUNK, BK=rows, BV=cols, num_warps=warps)
+        if parts == 1:
+            return d_q[0], d_k[0], d_v, d_alpha[0], d_beta[0], None, d_s0
+        return d_q.sum(0), d_k.sum(0), d_v, d_alpha.sum(0), d_beta.sum(0), None, d_s0
 
 
 def delta_recurrence(q, k, v, alpha, beta, mask, s0):
