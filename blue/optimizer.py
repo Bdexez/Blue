@@ -33,8 +33,8 @@ def newton_schulz_orthogonalize(matrix: torch.Tensor, *, steps: int = 5, eps: fl
     x = x / (norm + eps)
     for _ in range(steps):
         gram = x @ x.T
-        poly = b * gram + c * (gram @ gram)
-        x = a * x + poly @ x
+        poly = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.addmm(x, poly, x, beta=a)
     if transposed:
         x = x.T
     return x.to(matrix.dtype)
@@ -58,9 +58,10 @@ def newton_schulz_orthogonalize_batch(matrices: torch.Tensor, *, steps: int = 5,
     norm = x.flatten(1).norm(dim=1)[:, None, None]
     x = (x / (norm + eps)).to(dtype)
     for _ in range(steps):
-        gram = x @ x.transpose(1, 2)
-        poly = b * gram + c * (gram @ gram)
-        x = a * x + poly @ x
+        # Coefficients portés par les produits (beta, alpha) : pas de noyaux élément par élément séparés.
+        gram = torch.bmm(x, x.transpose(1, 2))
+        poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.baddbmm(x, poly, x, beta=a)
     x = x.float()
     if transposed:
         x = x.transpose(1, 2)
