@@ -30,6 +30,14 @@ Refactors of the model must not change its outputs. Record reference outputs bef
 
 The recording covers logits, forecasts, losses, every parameter gradient and greedy, stochastic, speculative, Jacobi and beam generations (with left padding) for 14 feature combinations. A pure refactor should compare with tolerance 0; reordering floating-point operations typically stays below `--tolerance 1e-5`. `python -m blue verify` additionally checks causality, cache equivalence, padding and geometric invariances, gradient checkpointing and finite gradients for any configuration.
 
+## CUDA kernels and decode graphs
+
+On CUDA, several layers run Triton kernels (`blue/*_triton.py`: TTT, episodic memory, Gated DeltaNet, Sinkhorn, stable RMSNorm, SwiGLU/KAN, decoding MoE experts), long attention uses FlexAttention, and `generate` replays fixed-shape segments of each block as CUDA graphs (`DecodeGraphs` in `blue/modules.py`). Each has a PyTorch reference path, which the CPU always uses, and a CUDA smoke test comparing outputs and every gradient against it (`use_triton = False`, `USE_FLEX_ATTENTION`, `USE_DECODE_GRAPHS`). When changing one:
+
+- compare against the reference path, not only end-to-end losses, with a tolerance relative to each gradient's magnitude (near-zero gradients are pure rounding noise on GPU);
+- for decode graphs, check exact logits over several forced steps, with two latent reasoning steps and context guidance: a cached state must never be a view on a graph's output buffer;
+- every kernel or graph must fall back to the PyTorch path when Triton, FlexAttention or a capture is unavailable.
+
 ## Measuring performance
 
 ```bash
