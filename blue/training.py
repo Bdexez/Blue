@@ -507,7 +507,15 @@ def train(args, config):
     scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16")
     if "optimizer" in payload:
         try:
-            optimizer.load_state_dict(payload["optimizer"])
+            try:
+                optimizer.load_state_dict(payload["optimizer"])
+            except ValueError:
+                # Checkpoint antérieur à l'exemption des vecteurs et de l'embedding : même règle pour la reprise.
+                optimizer = build_optimizer(model, name=args.optimizer, lr=args.lr, weight_decay=args.weight_decay,
+                                            decay_all=True)
+                optimizer.load_state_dict(payload["optimizer"])
+                warnings.warn("Checkpoint antérieur : weight decay conservé sur tous les paramètres pour cette reprise",
+                              RuntimeWarning)
         except ValueError as exc:
             raise ValueError("L'état de l'optimiseur ne correspond pas à ses groupes de paramètres "
                              "(checkpoint Muon antérieur à la restriction de Muon aux poids linéaires ?) ; "

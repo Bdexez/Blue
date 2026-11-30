@@ -79,3 +79,39 @@ class MuonOptimizerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeightDecayGroupTests(unittest.TestCase):
+    def test_vectors_and_token_embedding_are_exempt_from_weight_decay(self):
+        model = Blue(BlueConfig.preset("tiny"))
+        names = {id(p): name for name, p in model.named_parameters()}
+        for name in ("adamw", "muon"):
+            with self.subTest(optimizer=name):
+                optimizer = build_optimizer(model, name=name, lr=1e-3, weight_decay=0.1)
+                decay = {names[id(p)]: group["weight_decay"] for group in optimizer.param_groups
+                         for p in group["params"]}
+                self.assertEqual(set(decay), set(names.values()))  # Chaque paramètre une seule fois.
+                self.assertEqual(decay["embedding.weight"], 0.0)
+                self.assertEqual(decay["blocks.0.norm1.weight"], 0.0)
+                self.assertEqual(decay["blocks.0.attn.q.weight"], 0.1)
+                self.assertTrue(all(value == 0.0 for key, value in decay.items()
+                                    if dict(model.named_parameters())[key].ndim < 2))
+                legacy = build_optimizer(model, name=name, lr=1e-3, weight_decay=0.1, decay_all=True)
+                self.assertTrue(all(group["weight_decay"] == 0.1 for group in legacy.param_groups))
+
+    def test_checkpoint_with_the_previous_grouping_resumes(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            output = Path(directory) / "run"
+            arguments = ["train", "--preset", "tiny", "--steps", "6", "--output", str(output), "--log-every", "100"]
+            main([*arguments, "--stop-after", "3"])
+            # Remplacer l'état de l'optimiseur par celui de l'ancienne règle (weight decay sur tout).
+            payload = torch.load(output / "latest.pt", weights_only=False)
+            model, _ = load_checkpoint(output / "latest.pt")
+            legacy = build_optimizer(model, name="adamw", lr=3e-4, weight_decay=0.01, decay_all=True)
+            payload["optimizer"] = legacy.state_dict()
+            torch.save(payload, output / "latest.pt")
+            with self.assertWarns(RuntimeWarning):
+                main([*arguments, "--resume", "auto"])
+            resumed = torch.load(output / "latest.pt", weights_only=False)
+            self.assertEqual(resumed["step"], 6)
+            self.assertEqual(len(resumed["optimizer"]["param_groups"]), len(legacy.state_dict()["param_groups"]))
