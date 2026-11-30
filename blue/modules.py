@@ -1484,10 +1484,15 @@ class DecodeGraphs:
     """
 
     def __init__(self):
-        # Une mémoire propre à chaque graphe : partagée, une capture ultérieure réutilisait des blocs
-        # qu'un état du cache (vue sur une sortie d'un autre graphe) relisait au pas suivant.
         self.entries = {}
         self.allow_capture = True
+        # Une mémoire commune à tous les graphes (par GPU), qui ne contient que leurs temporaires : chaque graphe
+        # recopie ses sorties, dans le graphe même, vers des tampons alloués hors de cette mémoire. Les
+        # temporaires ne servent que pendant le rejeu de leur graphe ; une sortie placée dans les temporaires
+        # d'un autre graphe serait écrasée par son rejeu avant d'être lue (``v_first`` de la première couche,
+        # lu par les suivantes). Une mémoire par graphe gardait au moins 20 Mio chacune (espace de travail de
+        # cuBLASLt alloué à chaque produit capturé) : 2 Gio pour les 96 graphes du décodage de ``hyper``.
+        self.pools = {}
 
     def run(self, key, function, inputs, fixed, *, keep=(), **options):
         """Résultat de ``function(*inputs, *fixed, **options)``, rejoué en graphe si possible.
@@ -1532,9 +1537,16 @@ class DecodeGraphs:
                 for _ in range(2):  # Échauffement : tables d'adresses et allocations hors capture.
                     expected = run()
             torch.cuda.current_stream().wait_stream(side)
+            # Tampons de sortie hors de la mémoire du graphe (voir __init__).
+            out = tuple(None if t is None else torch.empty_like(t) for t in expected)
+            device = torch.cuda.current_device()
+            if device not in self.pools:
+                self.pools[device] = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                out = run()
+            with torch.cuda.graph(graph, pool=self.pools[device]):
+                for buffer, value in zip(out, run()):
+                    if buffer is not None:
+                        buffer.copy_(value)
             graph.replay()
             same = all((a is None and b is None) or (a is not None and b is not None
                                                      and torch.allclose(a, b, rtol=1e-4, atol=1e-5))
