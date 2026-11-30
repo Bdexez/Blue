@@ -1,5 +1,6 @@
 """Chemins CUDA : ignorés sans GPU, exécutés localement quand CUDA est disponible."""
 
+import itertools
 import unittest
 from dataclasses import replace
 
@@ -328,12 +329,17 @@ class TritonSinkhornTests(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class StableNormCudaTests(unittest.TestCase):
     def test_small_fp64_and_large_triton_paths_match_the_exact_formula(self):
+        from unittest import mock
+        import blue.modules as modules
         from blue.modules import RMSNorm
         torch.manual_seed(0)
-        # (1, 768) et (7, 1000) : FP64 fusionné ; (8, 4096) et (5, 3000, 8) : noyau Triton (ou mise à l'échelle).
-        for shape in ((1, 768), (7, 1000), (8, 4096), (5, 3000, 8)):
+        # Noyau Triton pour toutes les tailles ; sans Triton, (1, 768) et (7, 1000) en FP64 fusionné,
+        # (8, 4096) et (5, 3000, 8) par mise à l'échelle.
+        for shape, triton_available in itertools.product(((1, 768), (7, 1000), (8, 4096), (5, 3000, 8)), (True, False)):
             for magnitude in (1.0, 1e30, 1e-30):
-                with self.subTest(shape=shape, magnitude=magnitude):
+                ready = modules.stable_norm_triton_ready if triton_available else (lambda x, eps: False)
+                with self.subTest(shape=shape, triton=triton_available, magnitude=magnitude), \
+                        mock.patch.object(modules, "stable_norm_triton_ready", ready):
                     norm = RMSNorm(shape[-1], stable=True).cuda()
                     x = (torch.randn(shape, device="cuda") * magnitude).requires_grad_()
                     direction = torch.randn(shape, device="cuda")

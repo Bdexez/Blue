@@ -54,14 +54,18 @@ class RMSNorm(nn.Module):
                 # fusionné, sans arrondi intermédiaire vers le dtype réduit de l'entrée.
                 return F.rms_norm(x.float(), x.shape[-1:], self.weight, eps=self.eps)
             normalized = F.rms_norm(x.float(), x.shape[-1:], eps=self.eps)
+        elif stable_norm_triton_ready(x, self.eps):
+            # Même mise à l'échelle par ligne, gain compris, en un noyau par passe au lieu d'une dizaine. Aussi
+            # pour les petits tenseurs du décodage : dans les CUDA graphs, 1.9 µs contre 28 µs par norme en FP64
+            # (décodage hyper 51.3 -> 43.3 ms par token) ; hors graphe, le lancement Triton coûte plus cher
+            # (génération courte de hyper 167 -> 181 ms par token), mais graphes et exécution normale restent
+            # identiques au bit près.
+            return stable_rms_norm(x, self.weight, self.eps)
         elif x.is_cuda and x.dtype != torch.float64 and x.numel() <= 16384:
-            # Petits tenseurs (décodage) : toute valeur finie FP32/BF16/FP16 est inférieure à 3.4e38, son
+            # Sans Triton, petits tenseurs : toute valeur finie FP32/BF16/FP16 est inférieure à 3.4e38, son
             # carré (1.2e77) tient en FP64 ; un seul noyau fusionné, sans débordement. Au-delà, le FP64
             # des GPU grand public devient plus lent que la mise à l'échelle.
             normalized = F.rms_norm(x.double(), x.shape[-1:], eps=self.eps)
-        elif stable_norm_triton_ready(x, self.eps):
-            # Même mise à l'échelle par ligne, gain compris, en un noyau par passe au lieu d'une dizaine.
-            return stable_rms_norm(x, self.weight, self.eps)
         else:
             # Le facteur détaché s'élimine algébriquement ; il borne les carrés
             # sans modifier le gradient, même pour des activations très grandes.
