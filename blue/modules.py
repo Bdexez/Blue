@@ -1675,8 +1675,11 @@ class DecoderBlock(nn.Module):
                                                                                       use_cache)
         else:
             if self.hc_attn is not None:
-                h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
-                h = self.norm1(self.hc_attn.combine_input(x, h_pre))
+                if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
+                    # Décodage : routage des flux (Sinkhorn), combinaison et norme d'entrée rejoués en graphe.
+                    h, h_post, h_res = graphs.run((id(self), graph_slot, "streams_in"), self._streams_input, (x,), ())
+                else:
+                    h, h_post, h_res = self._streams_input(x)
                 h_post_res = h_post, h_res
             else:
                 h = self.norm1(x)
@@ -1714,6 +1717,11 @@ class DecoderBlock(nn.Module):
                       if use_cache else None)
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
                                   v_first, q_first, entropy)
+
+    def _streams_input(self, x):
+        """Hyper-connexions : poids de routage des flux, entrée combinée et normalisée de l'attention."""
+        h_pre, h_post, h_res = self.hc_attn.routing_weights(x)
+        return self.norm1(self.hc_attn.combine_input(x, h_pre)), h_post, h_res
 
     def _mix(self, x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, *, dense=None):
         """Convolution, branches récurrentes et résidu de la première moitié du bloc."""

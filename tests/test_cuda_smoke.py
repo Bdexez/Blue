@@ -624,9 +624,10 @@ class DecodeGraphTests(unittest.TestCase):
             captures.append(result != "eager")
             return result
 
-        # Branches récurrentes, puis routage en profondeur. Les graphes d'un modèle sont conservés d'un appel à
-        # l'autre : seul le premier sous-test capture, les suivants les rejouent.
-        for changes in ({"ssm_state_dim": 8, "ttt_state_dim": 8}, {"depth_routing_capacity": 0.6}):
+        # Branches récurrentes, routage en profondeur, puis hyper-connexions (flux résiduels multiples). Les
+        # graphes d'un modèle sont conservés d'un appel à l'autre : seul le premier sous-test capture.
+        for changes in ({"ssm_state_dim": 8, "ttt_state_dim": 8}, {"depth_routing_capacity": 0.6},
+                        {"residual_streams": 4, "latent_reasoning_steps": 2}):
             captured_once = []
             torch.manual_seed(0)
             model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()
