@@ -6,6 +6,13 @@ from torch.optim import Optimizer
 
 from .lora import DoRALinear
 
+# beta2 = 0.95 (usage des grands modèles de langage) plutôt que 0.999 : moyenne des carrés des gradients
+# adaptée plus vite. A/B sur le preset tiny, 1 500 pas, 3 graines, perte de validation : AdamW
+# 0.1222/0.1198/0.1120 -> 0.0973/0.0947/0.0895, Muon 0.4717/0.4701/0.4484 -> 0.4014/0.3828/0.3721 ;
+# à 4 000 pas, même perte totale (0.0662 contre 0.0656) mais perte de texte 0.0022 -> 0.0002.
+# Un checkpoint repris garde les bêtas enregistrés dans l'état de son optimiseur.
+ADAM_BETAS = (0.9, 0.95)
+
 
 def newton_schulz_orthogonalize(matrix: torch.Tensor, *, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
     """Approcher le facteur polaire U V^T d'une matrice 2D par itération quintique.
@@ -77,7 +84,7 @@ class MuonAdamW(Optimizer):
 
     def __init__(self, param_groups, *, lr: float = 3e-4, weight_decay: float = 0.01,
                  momentum: float = 0.95, nesterov: bool = True, ns_steps: int = 5,
-                 betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8):
+                 betas: tuple[float, float] = ADAM_BETAS, eps: float = 1e-8):
         if not math.isfinite(lr) or lr <= 0:
             raise ValueError("lr doit être fini et > 0")
         if not math.isfinite(weight_decay) or weight_decay < 0:
@@ -259,7 +266,7 @@ def build_optimizer(model, *, name: str = "adamw", lr: float, weight_decay: floa
         # 10.9 -> 4.1 ms sur GPU, 103 -> 29 ms sur CPU. Un checkpoint restaure ses propres réglages.
         fused = all(p.is_floating_point() and p.device.type in ("cpu", "cuda") for p in trainable)
         return torch.optim.AdamW([g for g in groups if g["params"]], lr=lr, weight_decay=weight_decay,
-                                 fused=fused or None)
+                                 betas=ADAM_BETAS, fused=fused or None)
     # Muon orthogonalise des matrices de projection. Les gains, biais, embeddings,
     # positions, coefficients et autres tableaux 2D qui ne sont pas des poids
     # linéaires suivent AdamW : une mise à jour orthogonale de RMS fixe n'y a pas de sens.
