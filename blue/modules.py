@@ -1575,15 +1575,27 @@ class _StaticKV:
     """Cache KV de capacité fixe d'une couche au décodage rejoué : positions [start_pos, start_pos + length[
     dans l'ordre, rangées en tête des tampons ; ``start`` est start_pos en tenseur (entrée fixe des graphes)."""
 
-    def __init__(self, cache, capacity):
+    def __init__(self, cache, capacity, context=()):
         b, h, _, d = cache.key.shape
         self.key = cache.key.new_zeros(b, h, capacity, d)
         self.value = cache.value.new_zeros(b, h, capacity, cache.value.size(-1))
         self.valid = cache.valid.new_zeros(b, capacity)
         self.start = torch.zeros(1, dtype=torch.long, device=cache.key.device)
-        self.load(cache)
+        self.context = None
+        self.load(cache, context)
 
-    def load(self, cache):
+    def load(self, cache, context=()):
+        """Recopier ``cache`` en tête des tampons, et le contexte de l'attention croisée (constant pendant la
+        génération) dans des copies persistantes, entrées fixes des graphes."""
+        same = self.context is not None and len(self.context) == len(context) and all(
+            (a is None) == (b is None) and (a is None or (a.shape == b.shape and a.dtype == b.dtype))
+            for a, b in zip(self.context, context))
+        if same:
+            for copy, value in zip(self.context, context):
+                if copy is not None:
+                    copy.copy_(value)
+        else:
+            self.context = tuple(None if value is None else value.clone() for value in context)
         t = cache.key.size(-2)
         self.key[:, :, :t] = cache.key
         self.value[:, :, :t] = cache.value
@@ -1628,6 +1640,7 @@ class DecodeGraphs:
         self.static_kv = False
         self.kv = {}
         self.kv_epoch = 0  # Génération en cours : un tampon d'une génération passée peut être réutilisé.
+        self.step = {}
         # Une mémoire commune à tous les graphes (par GPU), qui ne contient que leurs temporaires : chaque graphe
         # recopie ses sorties, dans le graphe même, vers des tampons alloués hors de cette mémoire. Les
         # temporaires ne servent que pendant le rejeu de leur graphe ; une sortie placée dans les temporaires
@@ -1666,7 +1679,20 @@ class DecodeGraphs:
                         for index, value in enumerate(out))
         return out
 
-    def kv_buffer(self, key, cache, window):
+    def step_tensors(self, offset, batch, device):
+        """Position du pas et validité (toutes vraies : décodage dense) communes aux blocs rejoués sur caches KV
+        fixes : toujours les mêmes tenseurs (entrées fixes des graphes, sans copie par bloc), la position y est
+        écrite une fois par pas."""
+        entry = self.step.get((device, batch))
+        if entry is None:
+            entry = self.step[(device, batch)] = [torch.full((1,), offset, dtype=torch.long, device=device),
+                                                  torch.ones(batch, 1, dtype=torch.bool, device=device), offset]
+        elif entry[2] != offset:
+            entry[0].fill_(offset)
+            entry[2] = offset
+        return entry[0], entry[1]
+
+    def kv_buffer(self, key, cache, window, context=()):
         """Indice et tampons KV de ``key`` prêts à recevoir le token suivant de ``cache``.
 
         Un tampon qui contient déjà ``cache`` (sa vue, sans écriture depuis) le prolonge ; sinon ``cache`` est
@@ -1685,17 +1711,17 @@ class DecodeGraphs:
                           and b.key.shape[:2] == cache.key.shape[:2] and b.key.size(-1) == cache.key.size(-1)
                           and b.key.dtype == cache.key.dtype and b.key.size(2) >= capacity), None)
             if index is None:
-                buffers.append(_StaticKV(cache, capacity))
+                buffers.append(_StaticKV(cache, capacity, context))
                 index = len(buffers) - 1
             else:
-                buffers[index].load(cache)
+                buffers[index].load(cache, context)
         buffer = buffers[index]
         if buffer.length == buffer.key.size(2):
             if window and window - 1 < buffer.length:
                 buffer.compact(window - 1)
             else:
                 buffer = buffers[index] = _StaticKV(_ViewCache(*buffer.view()[:3], buffer.start_pos),
-                                                    2 * buffer.key.size(2))
+                                                    2 * buffer.key.size(2), buffer.context)
         buffer.epoch = self.kv_epoch
         return index, buffer
 
@@ -1918,15 +1944,16 @@ class DecoderBlock(nn.Module):
         croisée, experts) rejoué en un seul graphe."""
         rope = self.attn.rope
         rope._phase_tables(0, offset + 1, x.device, torch.float32)
-        positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
-        index, buffer = graphs.kv_buffer((id(self.attn), graph_slot), cache, self.attn.window)
+        positions, ones = graphs.step_tensors(offset, x.size(0), x.device)
         if cache.context_key is not None:
             context_kv = cache.context_key, cache.context_value
         else:
             context_kv = self.cross.project_context(context)
+        index, buffer = graphs.kv_buffer((id(self.attn), graph_slot), cache, self.attn.window, (context, *context_kv))
         out = graphs.run((id(self), graph_slot, "block", index), self._decode_block_static,
-                         (x, positions, valid, cache.conv_state, cache.ssm_state, cache.ttt_state, context, *context_kv),
-                         (rope._tables[4], buffer.key, buffer.value, buffer.valid, buffer.start), keep=(1, 2, 3))
+                         (x, cache.conv_state, cache.ssm_state, cache.ttt_state),
+                         (rope._tables[4], buffer.key, buffer.value, buffer.valid, buffer.start, positions, ones,
+                          *buffer.context), keep=(1, 2, 3))
         buffer.length += 1
         x, conv_state, ssm_state, ttt_state, balance, z_loss, usage, depth_loss, entropy = out
         k, v, key_valid, _, _ = buffer.view()
@@ -1934,8 +1961,8 @@ class DecoderBlock(nn.Module):
                                 ssm_state=ssm_state, ttt_state=ttt_state)
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss, None, None, entropy)
 
-    def _decode_block_static(self, x, positions, valid, conv_prev, ssm_prev, ttt_prev, context, context_k, context_v,
-                             table, key_buf, value_buf, valid_buf, start):
+    def _decode_block_static(self, x, conv_prev, ssm_prev, ttt_prev, table, key_buf, value_buf, valid_buf, start,
+                             positions, valid, context, context_k, context_v):
         h, q, k, v = self._decode_attention_inputs(x, positions, table)
         attention, = self.attn._decode_attend_static(q, k, v, valid, positions, key_buf, value_buf, valid_buf, start)
         x, conv_state, ssm_state, ttt_state = self._mix(x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, None, None,
