@@ -75,6 +75,30 @@ def model_measures(name, changes, device, args):
 
     decode()
     result["decode_ms_per_token"] = median_ms(decode, device, max(args.repeats // 2, 1)) / args.new_tokens
+    if not changes:
+        # Lot de 4 prompts de longueurs différentes (padding à gauche), puis le modèle en BF16 (GPU).
+        rows = min(4, args.batch_size)
+        padded = ids[:rows, :prompt.size(1)]
+        mask = torch.ones_like(padded, dtype=torch.bool)
+        mask[1:, :prompt.size(1) // 4] = False
+        batch_context = dict(images=batch["images"][:rows], series=batch["series"][:rows])
+
+        def decode_padded():
+            model.generate(padded, max_new_tokens=args.new_tokens, temperature=0.8, eos_id=None, attention_mask=mask,
+                           **batch_context)
+
+        decode_padded()
+        result["decode_padded_batch_ms_per_token"] = (
+            median_ms(decode_padded, device, max(args.repeats // 2, 1)) / args.new_tokens)
+        if device.type == "cuda":
+            model.to(torch.bfloat16)
+            half_context = {key: value.to(torch.bfloat16) for key, value in context.items()}
+
+            def decode_bf16():
+                model.generate(prompt, max_new_tokens=args.new_tokens, temperature=0.8, eos_id=None, **half_context)
+
+            decode_bf16()
+            result["decode_bf16_ms_per_token"] = median_ms(decode_bf16, device, max(args.repeats // 2, 1)) / args.new_tokens
     return result
 
 
