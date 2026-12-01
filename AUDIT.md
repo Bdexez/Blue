@@ -47,7 +47,7 @@ Même banc et même machine (RTX 3060 Ti, Ryzen 6 cœurs), au début de la sessi
 | CPU, pas d'entraînement `small` | 314.5 ms | 293.3 ms | ×1.07 |
 | CPU, décodage `small` | 9.55 ms/token | 8.25 ms/token | ×1.16 |
 
-Hors banc : décodage du preset `hyper` 303 → 43 ms par token ; lot de 4 avec padding à gauche (`small`) 7.73 → 2.27 ms par token ; `small` en BF16 2.54 → 2.12 ms par token ; pas d'entraînement par la CLI 53.0 → 44.8 ms (AdamW), 141 → 67 ms (Muon) ; attention longue des options `hyper` à 2 048 tokens 383 → 203 ms et 2 428 → 766 Mio.
+Hors banc : décodage du preset `hyper` 303 → 43 ms par token ; `workstation` (549 M paramètres) 3.06 ms par token avec les graphes contre 9.45 sans ; lot de 4 avec padding à gauche (`small`) 7.73 → 2.27 ms par token ; `small` en BF16 2.54 → 2.12 ms par token ; pas d'entraînement par la CLI 53.0 → 44.8 ms (AdamW), 141 → 67 ms (Muon) ; attention longue des options `hyper` à 2 048 tokens 383 → 203 ms et 2 428 → 766 Mio.
 
 
 Mesures de `tools/benchmark_hotpaths.py`, médianes après échauffement : preset `small`, lot de 8, 96 tokens, 64 tokens générés, 6 threads CPU, RTX 3060 Ti, PyTorch 2.15. Chaque valeur est la meilleure de deux exécutions alternées des deux versions dans la même session. Les données brutes sont dans [audit-hotpaths-before.json](artifacts/audit-hotpaths-before.json) et [audit-hotpaths-after.json](artifacts/audit-hotpaths-after.json).
