@@ -51,6 +51,10 @@ class ModelCache:
     position_shift: torch.Tensor | None = None
 
 
+# Intervalle, en pas, de la lecture par l'hôte de la fin de toutes les lignes pendant la génération (une
+# synchronisation) : à chaque pas, elle coûtait 20 % du décodage de small (1.70 contre 1.41 ms par token).
+EOS_CHECK_EVERY = 16
+
 # Tokens de contrôle réservés (0, 1, 3), jamais générés. Masque mis en cache par appareil et taille de
 # vocabulaire : un indice en liste Python serait recopié de l'hôte, ce qui synchronise à chaque token.
 _RESERVED_MASKS = {}
@@ -1547,6 +1551,10 @@ class Blue(nn.Module):
             finished = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
             # Sur GPU, le contrôle des logits non finis ne synchronise pas à chaque token : erreur levée à la fin.
             nonfinite = torch.zeros((), dtype=torch.bool, device=input_ids.device) if input_ids.is_cuda else None
+            # Fin de toutes les lignes (eos_id) : pas où elle survient, tenu sur l'appareil et lu par l'hôte tous les
+            # EOS_CHECK_EVERY pas seulement ; la sortie est ensuite coupée juste après ce pas (les tokens suivants
+            # seraient de toute façon eos_id), comme un arrêt immédiat.
+            all_done = torch.full((), -1, dtype=torch.long, device=input_ids.device) if eos_id is not None else None
             mirostat_mu = (
                 torch.full((input_ids.size(0),), 2.0 * float(mirostat_tau), device=input_ids.device, dtype=torch.float32)
                 if (mirostat_tau > 0.0 and temperature > 0.0) else None
@@ -1605,11 +1613,16 @@ class Blue(nn.Module):
                 if eos_id is not None:
                     next_token = torch.where(finished, eos_id, next_token)
                     finished = finished | (next_token == eos_id)
+                    all_done = torch.where((all_done < 0) & finished.all(), step, all_done)
                 result = torch.cat((result, next_token[:, None]), -1)
-                if eos_id is not None and finished.all():
+                if eos_id is not None and (step + 1) % EOS_CHECK_EVERY == 0 and bool(all_done >= 0):
                     break
             if nonfinite is not None and bool(nonfinite):
                 raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
+            if all_done is not None:
+                done_step = int(all_done)
+                if done_step >= 0:
+                    result = result[:, :input_ids.size(1) + done_step + 1]
             return result
         finally:
             graphs = blue_modules._active_decode_graphs
