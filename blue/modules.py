@@ -192,8 +192,8 @@ class RotaryEmbedding(nn.Module):
         return base
 
     def forward(self, x, offset=0, shift=None, *, positions=None):
-        """``positions`` : tenseur [T] des positions absolues, lu à la place de ``offset`` (décodage rejoué en
-        CUDA graph, où un décalage Python serait figé) ; les tables doivent déjà couvrir ces positions."""
+        """``positions`` : positions d'un token, [1] ou une par ligne [B], lues à la place de ``offset`` (décodage
+        rejoué en CUDA graph, où un décalage Python serait figé) ; les tables doivent déjà couvrir ces positions."""
         # [B, H, T, D] ; phases calculées en fp32, même en précision mixte.
         if positions is not None:
             if shift is not None:
@@ -204,8 +204,11 @@ class RotaryEmbedding(nn.Module):
                 pairs = x.reshape(*x.shape[:-1], -1, 2)
                 if pairs.stride(-1) == 1 and pairs.storage_offset() % 2 == 0 and all(
                         stride % 2 == 0 for stride in pairs.stride()[:-1]):
-                    return torch.view_as_real(torch.view_as_complex(pairs) * rotation[positions]).flatten(-2)
-            cos, sin = cos_table[positions], sin_table[positions]
+                    rotation = rotation[positions].view(-1, 1, 1, rotation.size(-1))
+                    return torch.view_as_real(torch.view_as_complex(pairs) * rotation).flatten(-2)
+            # Une position commune [1] ou une par ligne [B] (padding à gauche) : [B ou 1, 1, 1, D/2].
+            cos = cos_table[positions].view(-1, 1, 1, cos_table.size(-1))
+            sin = sin_table[positions].view(-1, 1, 1, sin_table.size(-1))
             even, odd = x[..., 0::2], x[..., 1::2]
             return torch.stack((even * cos - odd * sin, even * sin + odd * cos), dim=-1).flatten(-2)
         if x.dtype == torch.float32:
@@ -748,7 +751,9 @@ class GroupedQueryAttention(nn.Module):
             with torch.autocast(device_type=x.device.type, enabled=False):
                 pos = (torch.arange(offset, offset + t, device=x.device, dtype=torch.float32) if positions is None
                        else positions.to(torch.float32))
-                if position_shift is None:
+                if positions is not None:
+                    pos = pos.view(-1, 1, t, 1)  # Une position commune ou une par ligne.
+                elif position_shift is None:
                     pos = pos.view(1, 1, t, 1)
                 else:
                     pos = (pos[None] - position_shift[:, None]).clamp_min(0).view(b, 1, t, 1)
@@ -785,7 +790,7 @@ class GroupedQueryAttention(nn.Module):
                  position_shift=None, graph_slot=None):
         b, t, _ = x.shape
         graphs = _active_decode_graphs
-        if (graphs is not None and cache is not None and t == 1 and position_shift is None
+        if (graphs is not None and cache is not None and t == 1
                 and not torch.is_autocast_enabled(x.device.type)):
             # Décodage : projections et sortie, de formes fixes, rejouées en CUDA graphs (positions RoPE lues
             # dans un tenseur) ; cache, masques et attention, de taille variable, exécutés normalement.
@@ -794,6 +799,9 @@ class GroupedQueryAttention(nn.Module):
             # à max_seq_len coûterait des tables entières par couche (titan : environ 640 Mio).
             self.rope._phase_tables(0, offset + 1, x.device, x.dtype)
             positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
+            if position_shift is not None:
+                # Padding à gauche : positions comptées depuis le premier token valide de chaque ligne.
+                positions = (positions - position_shift).clamp_min(0)
             q, q1, q2, cache_k, cache_v, v_first, q_first = graphs.run(
                 (id(self), graph_slot, "project"), self._project_graphed, (x, positions, v0, q0),
                 self.rope._tables[2:])
@@ -1877,6 +1885,9 @@ class DecoderBlock(nn.Module):
         inputs_dense : toutes les positions de ``x`` sont valides (``dense`` exige aussi celles du cache)."""
         h_post_res = None
         project_attention = False  # Projection de sortie de l'attention laissée au graphe du mélange.
+        # Segments rejoués en graphes : seules les positions de la passe doivent être valides (celles du cache le
+        # sont aussi pour ``dense``) ; les clés invalides du cache restent masquées par l'attention.
+        step_dense = dense is True or inputs_dense is True
         graphs = _active_decode_graphs
         if (graphs is not None and graphs.static_kv and use_cache and cache is not None and x.size(1) == 1
                 and (dense is True or inputs_dense is True) and self.hc_attn is None and x.dtype == torch.float32
@@ -1898,7 +1909,7 @@ class DecoderBlock(nn.Module):
             project_attention = True
         else:
             if self.hc_attn is not None:
-                if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
+                if graphs is not None and cache is not None and x.size(1) == 1 and step_dense:
                     # Décodage : routage des flux (Sinkhorn), combinaison et norme d'entrée rejoués en graphe.
                     h, h_post, h_res = graphs.run((id(self), graph_slot, "streams_in"), self._streams_input, (x,), ())
                 else:
@@ -1916,11 +1927,11 @@ class DecoderBlock(nn.Module):
         h_post = h_res = None
         if self.hc_attn is not None:
             h_post, h_res = h_post_res
-        if graphs is not None and cache is not None and x.size(1) == 1 and dense is True:
+        if graphs is not None and cache is not None and x.size(1) == 1 and step_dense:
             x, conv_state, ssm_state, ttt_state = graphs.run(
                 (id(self), graph_slot, "mix", project_attention), self._mix,
                 (x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res),
-                (), keep=(1, 2, 3), dense=dense, project_attention=project_attention)
+                (), keep=(1, 2, 3), dense=True, project_attention=project_attention)
         else:
             x, conv_state, ssm_state, ttt_state = self._mix(
                 x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post, h_res, dense=dense,
@@ -1930,7 +1941,7 @@ class DecoderBlock(nn.Module):
         else:
             context_kv = self.cross.project_context(context)
         graphs = _active_decode_graphs
-        if (graphs is not None and use_cache and x.size(1) == 1 and dense is True and not auxiliary
+        if (graphs is not None and use_cache and x.size(1) == 1 and step_dense and not auxiliary
                 and self.moe._decode_kernel_ready(x)):
             x, balance, z_loss, usage, depth_loss, entropy = graphs.run(
                 (id(self), graph_slot, "experts"), self._cross_and_experts_flat, (x, h, valid, context, *context_kv), ())
