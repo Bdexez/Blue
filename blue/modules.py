@@ -575,6 +575,28 @@ class GroupedQueryAttention(nn.Module):
             y = self.out(y) * valid.unsqueeze(-1)
         return y, (cache_k, cache_v, key_valid, None, None)
 
+    def _decode_attend_static(self, q, k, v, valid, positions, key_buf, value_buf, valid_buf, start):
+        """Cœur de l'attention d'un token sur un cache de capacité fixe (rejoué en graphe) : écriture du token à
+        l'indice ``positions - start`` (idempotente), puis attention masquée sur toute la capacité."""
+        b = q.size(0)
+        index = positions - start
+        key_buf.index_copy_(2, index, k)
+        value_buf.index_copy_(2, index, v)
+        valid_buf.index_copy_(1, index, valid)
+        key_pos = start + torch.arange(key_buf.size(2), device=q.device)
+        visible = key_pos <= positions
+        if self.window:
+            visible = visible & (key_pos > positions - self.window)
+        mask = valid_buf[:, None, None, :] & visible[None, None, None, :]
+        # Une requête : produits directs, par tête KV (groupes de requêtes), plutôt qu'un noyau d'attention
+        # conçu pour de nombreuses requêtes (44.8 µs pour 319 clés).
+        kv_heads = key_buf.size(1)
+        grouped = q.reshape(b, kv_heads, -1, q.size(-1))
+        scores = torch.matmul(grouped, key_buf.transpose(-2, -1)) * (q.size(-1) ** -0.5)
+        scores = scores.masked_fill(~mask, -torch.inf)
+        y = torch.matmul(torch.softmax(scores, dim=-1), value_buf)
+        return (y.reshape(b, -1, 1, y.size(-1)).transpose(1, 2).reshape(b, 1, -1),)
+
     def _flex_plan(self, x, key_valid, t, seq_k, offset, start_pos):
         """Masque par blocs et modification des scores équivalents au masque dense et au biais d'oubli."""
         sinks, window, causal, cap = self.attention_sinks, self.window, self.causal, self.attn_logit_softcap
@@ -1538,6 +1560,59 @@ DECODE_GRAPH_MIN_TOKENS = 32
 _active_decode_graphs = None
 
 
+# Positions libres des caches KV de capacité fixe (et capacité minimale des couches globales).
+STATIC_KV_SLACK = 64
+
+
+class _ViewCache(NamedTuple):
+    key: torch.Tensor
+    value: torch.Tensor
+    valid: torch.Tensor
+    start_pos: int
+
+
+class _StaticKV:
+    """Cache KV de capacité fixe d'une couche au décodage rejoué : positions [start_pos, start_pos + length[
+    dans l'ordre, rangées en tête des tampons ; ``start`` est start_pos en tenseur (entrée fixe des graphes)."""
+
+    def __init__(self, cache, capacity):
+        b, h, _, d = cache.key.shape
+        self.key = cache.key.new_zeros(b, h, capacity, d)
+        self.value = cache.value.new_zeros(b, h, capacity, cache.value.size(-1))
+        self.valid = cache.valid.new_zeros(b, capacity)
+        self.start = torch.zeros(1, dtype=torch.long, device=cache.key.device)
+        self.load(cache)
+
+    def load(self, cache):
+        t = cache.key.size(-2)
+        self.key[:, :, :t] = cache.key
+        self.value[:, :, :t] = cache.value
+        self.valid[:, :t] = cache.valid
+        self.valid[:, t:] = False
+        self.length, self.start_pos = t, cache.start_pos
+        self.start.fill_(cache.start_pos)
+        self.epoch = None
+
+    def holds(self, cache):
+        """``cache`` est la vue de ces tampons, sans écriture depuis (le pas suivant peut s'y ajouter)."""
+        return (cache.key.data_ptr() == self.key.data_ptr() and cache.key.size(-2) == self.length
+                and cache.key.shape[:2] == self.key.shape[:2])
+
+    def compact(self, keep):
+        """Ne garder que les ``keep`` dernières positions, ramenées en tête (même adresse : graphes valides)."""
+        drop = self.length - keep
+        self.key[:, :, :keep] = self.key[:, :, drop:self.length].clone()
+        self.value[:, :, :keep] = self.value[:, :, drop:self.length].clone()
+        self.valid[:, :keep] = self.valid[:, drop:self.length].clone()
+        self.valid[:, keep:] = False
+        self.length, self.start_pos = keep, self.start_pos + drop
+        self.start.fill_(self.start_pos)
+
+    def view(self):
+        n = self.length
+        return self.key[:, :, :n], self.value[:, :, :n], self.valid[:, :n], None, None
+
+
 class DecodeGraphs:
     """Graphes de décodage d'un modèle, par bloc et par forme, conservés d'une génération à l'autre.
 
@@ -1548,6 +1623,11 @@ class DecodeGraphs:
     def __init__(self):
         self.entries = {}
         self.allow_capture = True
+        # Caches KV de capacité fixe (boucle d'échantillonnage de ``generate``, ``static_kv``), par couche et
+        # emplacement de cache : le cœur de l'attention est alors rejoué en graphe lui aussi.
+        self.static_kv = False
+        self.kv = {}
+        self.kv_epoch = 0  # Génération en cours : un tampon d'une génération passée peut être réutilisé.
         # Une mémoire commune à tous les graphes (par GPU), qui ne contient que leurs temporaires : chaque graphe
         # recopie ses sorties, dans le graphe même, vers des tampons alloués hors de cette mémoire. Les
         # temporaires ne servent que pendant le rejeu de leur graphe ; une sortie placée dans les temporaires
@@ -1585,6 +1665,39 @@ class DecodeGraphs:
             out = tuple(value.clone() if index in keep and value is not None else value
                         for index, value in enumerate(out))
         return out
+
+    def kv_buffer(self, key, cache, window):
+        """Indice et tampons KV de ``key`` prêts à recevoir le token suivant de ``cache``.
+
+        Un tampon qui contient déjà ``cache`` (sa vue, sans écriture depuis) le prolonge ; sinon ``cache`` est
+        recopié dans un tampon inutilisé pendant cette génération (jamais dans celui d'un autre cache vivant :
+        le guidage sans contexte fait passer deux caches par chaque couche), ou dans un nouveau tampon.
+        """
+        buffers = self.kv.setdefault(key, [])
+        index = next((i for i, b in enumerate(buffers) if b.holds(cache)), None)
+        if index is None:
+            length = cache.key.size(-2)
+            # Couches à fenêtre : window - 1 positions utiles et STATIC_KV_SLACK de marge avant compactage ;
+            # couches globales : puissance de deux, doublée quand elle est pleine (nouvelle capture).
+            capacity = max((window - 1 + STATIC_KV_SLACK) if window else max(STATIC_KV_SLACK, 1 << length.bit_length()),
+                           length + 1)
+            index = next((i for i, b in enumerate(buffers) if b.epoch != self.kv_epoch
+                          and b.key.shape[:2] == cache.key.shape[:2] and b.key.size(-1) == cache.key.size(-1)
+                          and b.key.dtype == cache.key.dtype and b.key.size(2) >= capacity), None)
+            if index is None:
+                buffers.append(_StaticKV(cache, capacity))
+                index = len(buffers) - 1
+            else:
+                buffers[index].load(cache)
+        buffer = buffers[index]
+        if buffer.length == buffer.key.size(2):
+            if window and window - 1 < buffer.length:
+                buffer.compact(window - 1)
+            else:
+                buffer = buffers[index] = _StaticKV(_ViewCache(*buffer.view()[:3], buffer.start_pos),
+                                                    2 * buffer.key.size(2))
+        buffer.epoch = self.kv_epoch
+        return index, buffer
 
     def _capture(self, function, inputs, fixed, options, sources):
         buffers = tuple(None if t is None else t.clone() for t in inputs)
@@ -1737,6 +1850,10 @@ class DecoderBlock(nn.Module):
         h_post_res = None
         project_attention = False  # Projection de sortie de l'attention laissée au graphe du mélange.
         graphs = _active_decode_graphs
+        if (graphs is not None and graphs.static_kv and use_cache and cache is not None and x.size(1) == 1
+                and dense is True and position_shift is None and self.hc_attn is None and x.dtype == torch.float32
+                and self.attn._plain_decode() and not auxiliary and self.moe._decode_kernel_ready(x)):
+            return self._decode_static(graphs, graph_slot, x, valid, context, cache, offset)
         if (graphs is not None and cache is not None and x.size(1) == 1 and dense is True and position_shift is None
                 and self.hc_attn is None and x.dtype == torch.float32 and self.attn._plain_decode()):
             # Décodage : norme d'entrée, projections et RoPE rejouées en graphe ; cache et SDPA, de taille
@@ -1746,8 +1863,8 @@ class DecoderBlock(nn.Module):
             positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
             h, q, k, v = graphs.run((id(self), graph_slot, "attention_inputs"), self._decode_attention_inputs,
                                     (x, positions), (rope._tables[4],))
-            attention, (k, v, key_valid, v_first, q_first) = self.attn._decode_attend(q, k, v, valid, cache, offset,
-                                                                                      use_cache, project=False)
+            attention, (k, v, key_valid, v_first, q_first) = self.attn._decode_attend(
+                q, k, v, valid, cache, offset, use_cache, project=False)
             project_attention = True
         else:
             if self.hc_attn is not None:
@@ -1795,6 +1912,36 @@ class DecoderBlock(nn.Module):
                       if use_cache else None)
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
                                   v_first, q_first, entropy)
+
+    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset):
+        """Un token sur caches KV de capacité fixe : tout le bloc (norme, q/k/v, attention, mélange, attention
+        croisée, experts) rejoué en un seul graphe."""
+        rope = self.attn.rope
+        rope._phase_tables(0, offset + 1, x.device, torch.float32)
+        positions = torch.full((1,), offset, device=x.device, dtype=torch.long)
+        index, buffer = graphs.kv_buffer((id(self.attn), graph_slot), cache, self.attn.window)
+        if cache.context_key is not None:
+            context_kv = cache.context_key, cache.context_value
+        else:
+            context_kv = self.cross.project_context(context)
+        out = graphs.run((id(self), graph_slot, "block", index), self._decode_block_static,
+                         (x, positions, valid, cache.conv_state, cache.ssm_state, cache.ttt_state, context, *context_kv),
+                         (rope._tables[4], buffer.key, buffer.value, buffer.valid, buffer.start), keep=(1, 2, 3))
+        buffer.length += 1
+        x, conv_state, ssm_state, ttt_state, balance, z_loss, usage, depth_loss, entropy = out
+        k, v, key_valid, _, _ = buffer.view()
+        next_cache = LayerCache(k, v, key_valid, conv_state, offset + 1 - k.size(-2), *context_kv,
+                                ssm_state=ssm_state, ttt_state=ttt_state)
+        return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss, None, None, entropy)
+
+    def _decode_block_static(self, x, positions, valid, conv_prev, ssm_prev, ttt_prev, context, context_k, context_v,
+                             table, key_buf, value_buf, valid_buf, start):
+        h, q, k, v = self._decode_attention_inputs(x, positions, table)
+        attention, = self.attn._decode_attend_static(q, k, v, valid, positions, key_buf, value_buf, valid_buf, start)
+        x, conv_state, ssm_state, ttt_state = self._mix(x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, None, None,
+                                                        dense=True, project_attention=True)
+        x, *losses = self._cross_and_experts(x, h, valid, context, (context_k, context_v), True, False)
+        return (x, conv_state, ssm_state, ttt_state, *losses)
 
     def _streams_input(self, x):
         """Hyper-connexions : poids de routage des flux, entrée combinée et normalisée de l'attention."""

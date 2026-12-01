@@ -652,11 +652,14 @@ class DecodeGraphTests(unittest.TestCase):
         # projections et sortie sont rejouées en graphes autour du cœur exécuté normalement.
         for changes in ({"ssm_state_dim": 8, "ttt_state_dim": 8}, {"depth_routing_capacity": 0.6},
                         {"residual_streams": 4, "latent_reasoning_steps": 2},
+                        # Petites fenêtres et petite marge : compactage et doublement des caches KV de capacité fixe.
+                        {"sliding_window": 3, "global_every": 2, "static_kv_slack": 2},
                         {"kv_lora_rank": 16, "differential_attention": True, "attention_sinks": 2,
                          "forgetting_attention": True, "attn_logit_softcap": 30.0, "gated_value_attention": True,
                          "head_confidence_gate": True, "nsa_block_size": 4, "value_residual": True}):
             captured_once = []
             torch.manual_seed(0)
+            slack = changes.pop("static_kv_slack", modules.STATIC_KV_SLACK)
             model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()
             batch = synthetic_batch(model.config, batch_size=2, device="cuda")
             prompt = torch.randint(4, 200, (2, 6), device="cuda")
@@ -670,6 +673,7 @@ class DecodeGraphTests(unittest.TestCase):
                         captures.clear()
                         torch.manual_seed(3)
                         with mock.patch.object(modules, "USE_DECODE_GRAPHS", use), \
+                                mock.patch.object(modules, "STATIC_KV_SLACK", slack), \
                                 mock.patch.object(modules, "DECODE_GRAPH_MIN_TOKENS", 1), \
                                 mock.patch.object(modules.DecodeGraphs, "_capture", counted):
                             first = model.generate(prompt[:1] if "beam_width" in kwargs else prompt,

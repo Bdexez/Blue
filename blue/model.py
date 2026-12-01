@@ -1469,6 +1469,12 @@ class Blue(nn.Module):
             )
             use_cfg = context_guidance_scale != 1.0 and has_mm_ctx
             uncond_ctx = {"attention_mask": context["attention_mask"]} if "attention_mask" in context else {}
+            # Boucle d'échantillonnage : chaque cache n'est relu qu'au pas suivant, ses clés et valeurs peuvent
+            # vivre dans des tampons de capacité fixe (cœur de l'attention rejoué en graphe).
+            graphs = blue_modules._active_decode_graphs
+            if graphs is not None:
+                graphs.static_kv = True
+                graphs.kv_epoch += 1
             for step in range(max_new_tokens):
                 cur_in = input_ids if step == 0 else result[:, -1:]
                 output = self(cur_in, cache=cache, use_cache=True, reasoning_steps=reasoning_steps,
@@ -1508,6 +1514,9 @@ class Blue(nn.Module):
                     break
             return result
         finally:
+            graphs = blue_modules._active_decode_graphs
+            if graphs is not None:
+                graphs.static_kv = False
             self.train(was_training)
 
     def _penalized_verify_logits(self, verify_logits: torch.Tensor, result: torch.Tensor,
