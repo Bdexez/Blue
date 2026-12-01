@@ -1570,6 +1570,8 @@ _active_decode_graphs = None
 
 # Positions libres des caches KV de capacité fixe (et capacité minimale des couches globales).
 STATIC_KV_SLACK = 64
+# Tampons gardés par couche et emplacement de cache (formes et lignées de cache successives).
+STATIC_KV_BUFFERS = 8
 
 
 class _ViewCache(NamedTuple):
@@ -1719,8 +1721,15 @@ class DecodeGraphs:
                           and b.key.shape[:2] == cache.key.shape[:2] and b.key.size(-1) == cache.key.size(-1)
                           and b.key.dtype == cache.key.dtype and b.key.size(2) >= capacity), None)
             if index is None:
-                buffers.append(_StaticKV(cache, capacity, context))
-                index = len(buffers) - 1
+                stale = [i for i, b in enumerate(buffers) if b.epoch != self.kv_epoch]
+                if len(buffers) >= STATIC_KV_BUFFERS and stale:
+                    # Formes successives (tailles de lot) : le tampon inutilisé depuis le plus longtemps est remplacé
+                    # à son indice (nouvelle adresse : son graphe sera recapturé), au lieu d'accumuler la mémoire.
+                    index = min(stale, key=lambda i: -1 if buffers[i].epoch is None else buffers[i].epoch)
+                    buffers[index] = _StaticKV(cache, capacity, context)
+                else:
+                    buffers.append(_StaticKV(cache, capacity, context))
+                    index = len(buffers) - 1
             else:
                 buffers[index].load(cache, context)
         buffer = buffers[index]
