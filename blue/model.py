@@ -1238,14 +1238,20 @@ class Blue(nn.Module):
         return scores
 
     @staticmethod
-    def _mirostat_v2_step(scores: torch.Tensor, mu: torch.Tensor, *,
-                          temperature: float, tau: float, eta: float) -> tuple[torch.Tensor, torch.Tensor]:
+    def _mirostat_v2_step(scores: torch.Tensor, mu: torch.Tensor, *, temperature: float, tau: float, eta: float,
+                          nonfinite: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """``nonfinite`` : contrôle du maximum reporté, comme pour ``_filtered_probs``."""
         scores = scores.float()
         _mask_reserved(scores)
         peak = scores.amax(-1, keepdim=True)
-        if not torch.isfinite(peak).all():
-            raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
-        probs = ((scores - peak) / temperature).softmax(-1)
+        if nonfinite is None:
+            if not torch.isfinite(peak).all():
+                raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
+            probs = ((scores - peak) / temperature).softmax(-1)
+        else:
+            finite = torch.isfinite(peak)
+            nonfinite.logical_or_(~finite.all())
+            probs = torch.where(finite, (scores - peak) / temperature, torch.zeros_like(scores)).softmax(-1)
         ordered_probs, order = probs.sort(dim=-1, descending=True)
         surprise = -torch.log2(ordered_probs.clamp_min(1e-12))
         remove = surprise > mu[:, None]
@@ -1601,6 +1607,7 @@ class Blue(nn.Module):
                     next_token, mirostat_mu = self._mirostat_v2_step(
                         scores, mirostat_mu,
                         temperature=temperature, tau=float(mirostat_tau), eta=float(mirostat_eta),
+                        nonfinite=nonfinite,
                     )
                 else:
                     probs = self._filtered_probs(
