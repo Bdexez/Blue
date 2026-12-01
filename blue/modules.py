@@ -1733,7 +1733,7 @@ class DecoderBlock(nn.Module):
 
     def _static_ready(self, x):
         """Bloc servi par le décodage sur caches KV de capacité fixe (bloc rejoué en un graphe)."""
-        return (self.hc_attn is None and x.dtype in _DECODE_DTYPES and not torch.is_autocast_enabled(x.device.type)
+        return (x.dtype in _DECODE_DTYPES and not torch.is_autocast_enabled(x.device.type)
                 and self.attn._plain_decode() and self.moe._decode_kernel_ready(x))
 
     def _static_prepare(self, graphs, graph_slot, x, context, cache, offset, position_shift):
@@ -1776,10 +1776,17 @@ class DecoderBlock(nn.Module):
                              value_buf, valid_buf, start, positions, valid, context, context_k, context_v, shift):
         # Positions RoPE comptées depuis le premier token valide de chaque ligne (padding à gauche).
         rope_positions = positions if shift is None else (positions - shift).clamp_min(0)
-        h, q, k, v = self._decode_attention_inputs(x, rope_positions, cos_table, sin_table, rotation)
+        tables = (cos_table, sin_table, rotation)
+        if self.hc_attn is not None:
+            # Hyper-connexions : routage des flux, entrée combinée et normalisée, puis q, k, v.
+            h, h_post, h_res = self._streams_input(x)
+            q, k, v = self.attn._decode_project(h, rope_positions, *tables)
+        else:
+            h, q, k, v = self._decode_attention_inputs(x, rope_positions, *tables)
+            h_post = h_res = None
         attention, = self.attn._decode_attend_static(q, k, v, valid, positions, key_buf, value_buf, valid_buf, start)
-        x, conv_state, ssm_state, ttt_state = self._mix(x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, None, None,
-                                                        dense=True, project_attention=True)
+        x, conv_state, ssm_state, ttt_state = self._mix(x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post,
+                                                        h_res, dense=True, project_attention=True)
         x, *losses = self._cross_and_experts(x, h, valid, context, (context_k, context_v), True, False)
         return (x, conv_state, ssm_state, ttt_state, *losses)
 

@@ -1164,7 +1164,7 @@ class Blue(nn.Module):
         steps = c.latent_reasoning_steps if reasoning_steps is None else reasoning_steps
         if (graphs is None or not graphs.static_kv or not isinstance(cache, ModelCache) or token.ndim != 2
                 or token.size(1) != 1
-                or steps != 1 or c.residual_streams != 1 or self.ngram is not None or self.ponder_halt is not None
+                or steps != 1 or self.ngram is not None or self.ponder_halt is not None
                 or cache.offset + 1 > c.max_seq_len
                 or (self.episodic_memory is not None and cache.episodic_memory is None)):
             return None
@@ -1196,13 +1196,15 @@ class Blue(nn.Module):
         n_states = 3 * len(self.blocks)
         states, memory, valid, fixed = tensors[:n_states], tensors[n_states], tensors[n_states + 1], tensors[n_states + 2:]
         x_raw = self.embedding(token)
-        x = self._prepare_reasoning_step(x_raw, x_raw, valid, 0)
+        initial = self._expand_streams(x_raw)
+        x = self._prepare_reasoning_step(initial, initial, valid, 0)
         next_states, start = [], 0
         for index, (block, count) in enumerate(zip(self.blocks, layer_inputs)):
             x, *block_states, _, _, _, _, _ = block._decode_block_static(x, *states[3 * index:3 * index + 3],
                                                                          *fixed[start:start + count])
             next_states.extend(block_states)
             start += count
+        x = self._collapse_streams(x)
         if self.episodic_memory is not None:
             x, memory = self.episodic_memory(x, valid, memory, dense=True)
         out_hidden = self.norm(x)
