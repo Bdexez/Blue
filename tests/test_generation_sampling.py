@@ -48,6 +48,18 @@ class GenerationSamplingTests(unittest.TestCase):
                 model.generate(torch.tensor([[1]]), max_new_tokens=1, temperature=0.5)
         self.assertTrue(model.training)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+    def test_nonfinite_maximum_is_reported_on_gpu_without_device_assert(self):
+        # Sur GPU, le contrôle est reporté en fin de génération (pas de synchronisation par token) : la ligne
+        # fautive est tirée uniformément, sans assertion du noyau d'échantillonnage, puis l'erreur est levée.
+        model = Blue(BlueConfig.preset("tiny")).cuda().eval()
+        scores = torch.zeros(1, 1, model.config.vocab_size, device="cuda")
+        scores[..., :] = float("nan")
+        with patch.object(model, "forward", return_value=SimpleNamespace(logits=scores, cache=object())):
+            with self.assertRaisesRegex(FloatingPointError, "maximum fini"):
+                model.generate(torch.tensor([[1]], device="cuda"), max_new_tokens=3, temperature=0.5, eos_id=None)
+        torch.cuda.synchronize()  # Aucune erreur CUDA différée.
+
     def test_normal_temperature_preserves_sampling_distribution(self):
         model = Blue(BlueConfig.preset("tiny"))
         scores = torch.full((1, 1, model.config.vocab_size), -3.0)

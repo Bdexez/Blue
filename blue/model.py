@@ -51,6 +51,24 @@ class ModelCache:
     position_shift: torch.Tensor | None = None
 
 
+# Tokens de contrôle réservés (0, 1, 3), jamais générés. Masque mis en cache par appareil et taille de
+# vocabulaire : un indice en liste Python serait recopié de l'hôte, ce qui synchronise à chaque token.
+_RESERVED_MASKS = {}
+
+
+def _mask_reserved(scores: torch.Tensor) -> torch.Tensor:
+    """Mettre à -inf, sur place, les scores des tokens réservés de ``scores`` [B, V]."""
+    key = (scores.device, scores.size(-1))
+    mask = _RESERVED_MASKS.get(key)
+    if mask is None:
+        # Tenseur ordinaire même créé pendant la génération (inference_mode), réutilisable avec autograd.
+        with torch.inference_mode(False):
+            mask = torch.zeros(scores.size(-1), dtype=torch.bool, device=scores.device)
+            mask[[0, 1, 3]] = True
+        _RESERVED_MASKS[key] = mask
+    return scores.masked_fill_(mask, -torch.inf)
+
+
 @dataclass
 class BlueOutput:
     logits: torch.Tensor | None
@@ -1158,7 +1176,7 @@ class Blue(nn.Module):
     def _mirostat_v2_step(scores: torch.Tensor, mu: torch.Tensor, *,
                           temperature: float, tau: float, eta: float) -> tuple[torch.Tensor, torch.Tensor]:
         scores = scores.float()
-        scores[:, [0, 1, 3]] = -torch.inf
+        _mask_reserved(scores)
         peak = scores.amax(-1, keepdim=True)
         if not torch.isfinite(peak).all():
             raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
@@ -1180,15 +1198,22 @@ class Blue(nn.Module):
                         min_p: float = 0.0, typical_p: float = 1.0,
                         eta_cutoff: float = 0.0, tfs_z: float = 1.0,
                         top_a: float = 0.0, edt_theta: float = 0.0,
-                        edt_n: float = 0.8) -> torch.Tensor:
+                        edt_n: float = 0.8, nonfinite: torch.Tensor | None = None) -> torch.Tensor:
+        """``nonfinite`` (booléen 0-d, sur le GPU) : contrôle du maximum reporté, sans synchronisation par token ;
+        il est mis à vrai et la ligne fautive tirée uniformément, l'appelant lève l'erreur en fin de génération."""
         scores = scores.float()
-        scores[:, [0, 1, 3]] = -torch.inf
+        _mask_reserved(scores)
         if not torch.finfo(torch.float32).tiny <= temperature <= torch.finfo(torch.float32).max:
             scores = scores.double()
         peak = scores.amax(-1, keepdim=True)
-        if not torch.isfinite(peak).all():
-            raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
-        scores = scores - peak
+        if nonfinite is None:
+            if not torch.isfinite(peak).all():
+                raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
+            scores = scores - peak
+        else:
+            finite = torch.isfinite(peak)
+            nonfinite.logical_or_(~finite.all())
+            scores = torch.where(finite, scores - peak, torch.zeros_like(scores))
         if edt_theta > 0.0:
             p_raw = scores.softmax(-1)
             log_p_raw = scores.log_softmax(-1)
@@ -1272,7 +1297,7 @@ class Blue(nn.Module):
                 repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
                 frequency_penalty=frequency_penalty, no_repeat_ngram_size=no_repeat_ngram_size,
             )
-            scores[:, [0, 1, 3]] = -torch.inf
+            _mask_reserved(scores)
             tok = scores.argmax(-1)
             drafts.append(tok)
             if cur_hist is not None:
@@ -1459,6 +1484,8 @@ class Blue(nn.Module):
                 )
             result = input_ids
             finished = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
+            # Sur GPU, le contrôle des logits non finis ne synchronise pas à chaque token : erreur levée à la fin.
+            nonfinite = torch.zeros((), dtype=torch.bool, device=input_ids.device) if input_ids.is_cuda else None
             mirostat_mu = (
                 torch.full((input_ids.size(0),), 2.0 * float(mirostat_tau), device=input_ids.device, dtype=torch.float32)
                 if (mirostat_tau > 0.0 and temperature > 0.0) else None
@@ -1492,7 +1519,7 @@ class Blue(nn.Module):
                     raw_logits = u_logits + float(context_guidance_scale) * (raw_logits.float() - u_logits)
                 scores = self._apply_penalties(raw_logits, result, **penalties)
                 # Les tokens de contrôle réservés ne sont pas des caractères générables.
-                scores[:, [0, 1, 3]] = -torch.inf
+                _mask_reserved(scores)
                 if temperature == 0:
                     next_token = scores.argmax(-1)
                 elif mirostat_mu is not None:
@@ -1505,7 +1532,7 @@ class Blue(nn.Module):
                         scores,
                         temperature=temperature, top_k=top_k, top_p=top_p,
                         min_p=min_p, typical_p=typical_p, eta_cutoff=eta_cutoff, tfs_z=tfs_z,
-                        top_a=top_a, edt_theta=edt_theta, edt_n=edt_n,
+                        top_a=top_a, edt_theta=edt_theta, edt_n=edt_n, nonfinite=nonfinite,
                     )
                     next_token = torch.multinomial(probs, 1).squeeze(-1)
                 if eos_id is not None:
@@ -1514,6 +1541,8 @@ class Blue(nn.Module):
                 result = torch.cat((result, next_token[:, None]), -1)
                 if eos_id is not None and finished.all():
                     break
+            if nonfinite is not None and bool(nonfinite):
+                raise FloatingPointError("Les logits générables doivent avoir un maximum fini")
             return result
         finally:
             graphs = blue_modules._active_decode_graphs
@@ -1527,7 +1556,7 @@ class Blue(nn.Module):
         for j in range(verify_logits.size(1)):
             hist = result if j == 0 else torch.cat((result, candidate[:, 1:j + 1]), dim=-1)
             row = self._apply_penalties(verify_logits[:, j], hist, **penalties)
-            row[:, [0, 1, 3]] = -torch.inf
+            _mask_reserved(row)
             rows.append(row)
         return torch.cat(rows, dim=0)
 
@@ -1587,7 +1616,7 @@ class Blue(nn.Module):
 
     def _greedy_token(self, logits, history, penalties):
         scores = self._apply_penalties(logits, history, **penalties)
-        scores[:, [0, 1, 3]] = -torch.inf
+        _mask_reserved(scores)
         return scores.argmax(-1)
 
     def _generate_speculative_greedy(self, input_ids, *, max_new_tokens, eos_id, reasoning_steps,
@@ -1731,7 +1760,7 @@ class Blue(nn.Module):
         vocab_size = self.config.vocab_size
         output = self(input_ids, cache=None, use_cache=True, reasoning_steps=reasoning_steps, **context)
         scores = self._apply_penalties(output.logits[:, -1], input_ids, **penalties)
-        scores[:, [0, 1, 3]] = -torch.inf
+        _mask_reserved(scores)
         log_probs = scores.log_softmax(-1)
         # Le premier pas n'offre que vocab_size candidats ; les suivants élargissent le faisceau.
         width = min(beam_width, vocab_size)
@@ -1752,7 +1781,7 @@ class Blue(nn.Module):
             out = self(seqs[:, -1:], cache=cache, use_cache=True, reasoning_steps=reasoning_steps)
             next_cache = out.cache
             step_scores = self._apply_penalties(out.logits[:, -1], seqs, **penalties)
-            step_scores[:, [0, 1, 3]] = -torch.inf
+            _mask_reserved(step_scores)
             step_lp = step_scores.log_softmax(-1)
             if eos_id is not None and bool(finished.any()):
                 eos_row = torch.full_like(step_lp[0], -torch.inf)
