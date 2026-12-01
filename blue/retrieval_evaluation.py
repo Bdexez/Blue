@@ -11,7 +11,7 @@ from .embedding_search import EmbeddingFile, search_embeddings
 
 
 def evaluate_retrieval(query_path, candidate_path, relevance_path, query_modality, candidate_modality, *,
-                       top_k=5, query_batch_size=16, candidate_batch_size=1024, exclude_self=False,
+                       top_k=5, query_batch_size=256, candidate_batch_size=1024, exclude_self=False,
                        skip_missing=False, geometry="euclidean", curvature=1.0):
     """Évaluer en macro-moyenne les requêtes comportant au moins un candidat pertinent."""
     if min(top_k, query_batch_size, candidate_batch_size) < 1:

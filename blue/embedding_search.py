@@ -151,7 +151,7 @@ class _CandidateBatches:
 
 
 def search_embeddings(query_path, candidate_path, query_modality, candidate_modality, *, top_k=5,
-                      query_batch_size=16, candidate_batch_size=1024, exclude_self=False, skip_missing=False,
+                      query_batch_size=256, candidate_batch_size=1024, exclude_self=False, skip_missing=False,
                       geometry="euclidean", curvature=1.0, candidate_cache_bytes=512 * 1024 * 1024):
     """Produire les voisins exacts, triés par score décroissant puis indice croissant."""
     if min(top_k, query_batch_size, candidate_batch_size) < 1:
@@ -186,9 +186,9 @@ def search_embeddings(query_path, candidate_path, query_modality, candidate_moda
             indices = candidate_indices.expand(len(query_indices), -1)
             scores = torch.cat((best_scores, scores), dim=1)
             indices = torch.cat((best_indices, indices), dim=1)
-            # Pré-tri par indice, puis tri stable par score pour départager les égalités.
-            order = indices.argsort(dim=1, stable=True)
-            scores, indices = scores.gather(1, order), indices.gather(1, order)
+            # Tri stable par score : les égalités restent dans l'ordre des indices croissants, puisque les meilleurs
+            # déjà retenus (triés par score puis indice) précèdent les candidats du lot, d'indices croissants et
+            # tous plus grands.
             order = scores.argsort(dim=1, descending=True, stable=True)[:, :top_k]
             best_scores, best_indices = scores.gather(1, order), indices.gather(1, order)
         for i, index in enumerate(query_indices.tolist()):

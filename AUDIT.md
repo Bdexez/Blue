@@ -150,6 +150,8 @@ Une sauvegarde de checkpoint `small` (542 Mo avec l'optimiseur) coûte environ 4
 
 Un essai de `torch.compile` sur les blocs du décodeur (preset `small`) accélérait un pas isolé de 51.5 à 41.5 ms, mais n'apportait rien dans la boucle d'entraînement réelle (61.7 contre 59.5 ms) : les formes changent d'un lot à l'autre (abandon de modalités, validation) et les recompilations annulent le gain. L'option n'a donc pas été conservée.
 
+- **Recherche de voisins exacte.** Chaque lot de requêtes triait deux fois tous ses candidats (par indice, puis de façon stable par score) ; le premier tri était inutile, les candidats arrivant par indices croissants et les meilleurs déjà retenus les précédant. Le lot de requêtes par défaut passe aussi de 16 à 256 (moins de parcours des candidats) : 10 000 × 10 000 vecteurs de dimension 256, 6.4 → 2.9 s, dont 1.8 s de lecture des fichiers. Résultats identiques à découpage égal ; d'un découpage à l'autre, des vecteurs identiques peuvent recevoir des scores différant au dernier bit (arrondi FP64 des produits par lots) et voir leur ordre changer, comme auparavant.
+
 ## Vérifications
 
 - `tests/test_audit_regressions.py` et `tests/test_ragged.py` couvrent chaque défaut ci-dessus : copie après entraînement, absence de graphe résiduel (y compris après recalcul des checkpoints), beam en lot, refus des options incompatibles, échelles INT4, identité de l'objectif observé, gradients des poids d'incertitude, répartition Muon, tables RoPE, indicateur dense, cache de recherche et détection d'un fichier modifié.
