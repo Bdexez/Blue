@@ -637,9 +637,9 @@ class FlexAttentionTests(unittest.TestCase):
 class DecodeGraphTests(unittest.TestCase):
     def test_graphed_generation_matches_eager_generation(self):
         from unittest import mock
-        import blue.modules as modules
+        import blue.decode_graphs as decode_graphs
         captures = []
-        capture = modules.DecodeGraphs._capture
+        capture = decode_graphs.DecodeGraphs._capture
 
         def counted(self, *args):
             result = capture(self, *args)
@@ -659,7 +659,7 @@ class DecodeGraphTests(unittest.TestCase):
                          "head_confidence_gate": True, "nsa_block_size": 4, "value_residual": True}):
             captured_once = []
             torch.manual_seed(0)
-            slack = changes.pop("static_kv_slack", modules.STATIC_KV_SLACK)
+            slack = changes.pop("static_kv_slack", decode_graphs.STATIC_KV_SLACK)
             model = Blue(replace(BlueConfig.preset("tiny"), **changes)).cuda().eval()
             batch = synthetic_batch(model.config, batch_size=2, device="cuda")
             prompt = torch.randint(4, 200, (2, 6), device="cuda")
@@ -677,10 +677,10 @@ class DecodeGraphTests(unittest.TestCase):
                     for use in (True, False):
                         captures.clear()
                         torch.manual_seed(3)
-                        with mock.patch.object(modules, "USE_DECODE_GRAPHS", use), \
-                                mock.patch.object(modules, "STATIC_KV_SLACK", slack), \
-                                mock.patch.object(modules, "DECODE_GRAPH_MIN_TOKENS", 1), \
-                                mock.patch.object(modules.DecodeGraphs, "_capture", counted):
+                        with mock.patch.object(decode_graphs, "USE_DECODE_GRAPHS", use), \
+                                mock.patch.object(decode_graphs, "STATIC_KV_SLACK", slack), \
+                                mock.patch.object(decode_graphs, "DECODE_GRAPH_MIN_TOKENS", 1), \
+                                mock.patch.object(decode_graphs.DecodeGraphs, "_capture", counted):
                             first = model.generate(prompt[:1] if "beam_width" in kwargs else prompt,
                                                    max_new_tokens=8, eos_id=None, **kwargs,
                                                    **({k: v[:1] for k, v in context.items()} if "beam_width" in kwargs
@@ -699,8 +699,8 @@ class DecodeGraphTests(unittest.TestCase):
         # Génération courte sur un nouveau modèle : sous DECODE_GRAPH_MIN_TOKENS, aucune capture.
         captures.clear()
         fresh = Blue(BlueConfig.preset("tiny")).cuda().eval()
-        with mock.patch.object(modules.DecodeGraphs, "_capture", counted):
-            fresh.generate(prompt[:1], max_new_tokens=modules.DECODE_GRAPH_MIN_TOKENS - 1, eos_id=None,
+        with mock.patch.object(decode_graphs.DecodeGraphs, "_capture", counted):
+            fresh.generate(prompt[:1], max_new_tokens=decode_graphs.DECODE_GRAPH_MIN_TOKENS - 1, eos_id=None,
                            images=context["images"][:1], series=context["series"][:1])
         self.assertFalse(captures)
 
@@ -708,7 +708,7 @@ class DecodeGraphTests(unittest.TestCase):
         # Pas forcés sur caches KV de capacité fixe, lot avec padding à gauche (clés invalides, positions RoPE
         # décalées par ligne), petites fenêtres et petite marge (compactages, doublement des couches globales).
         from unittest import mock
-        import blue.modules as modules
+        import blue.decode_graphs as decode_graphs
         torch.manual_seed(0)
         model = Blue(replace(BlueConfig.preset("tiny"), sliding_window=3, global_every=2)).cuda().eval()
         ids = torch.randint(4, 200, (2, 16), device="cuda")
@@ -716,9 +716,9 @@ class DecodeGraphTests(unittest.TestCase):
         mask[1, :2] = False
 
         def run(use):
-            graphs = modules.DecodeGraphs()
-            with torch.inference_mode(), mock.patch.object(modules, "STATIC_KV_SLACK", 2), \
-                    modules.decode_graphs(use, graphs):
+            graphs = decode_graphs.DecodeGraphs()
+            with torch.inference_mode(), mock.patch.object(decode_graphs, "STATIC_KV_SLACK", 2), \
+                    decode_graphs.decode_graphs(use, graphs):
                 graphs.static_kv = use
                 out = model(ids[:, :6], attention_mask=mask, use_cache=True)
                 cache, logits = out.cache, []
@@ -735,9 +735,9 @@ class DecodeGraphTests(unittest.TestCase):
     def test_decode_graphs_are_reused_until_parameters_change(self):
         import copy
         from unittest import mock
-        import blue.modules as modules
+        import blue.decode_graphs as decode_graphs
         captures = []
-        capture = modules.DecodeGraphs._capture
+        capture = decode_graphs.DecodeGraphs._capture
 
         def counted(self, *args):
             captures.append(1)
@@ -748,7 +748,7 @@ class DecodeGraphTests(unittest.TestCase):
         batch = synthetic_batch(model.config, batch_size=1, device="cuda")
         prompts = [torch.randint(4, 200, (1, 6), device="cuda") for _ in range(3)]
         context = dict(images=batch["images"], series=batch["series"])
-        with mock.patch.object(modules.DecodeGraphs, "_capture", counted):
+        with mock.patch.object(decode_graphs.DecodeGraphs, "_capture", counted):
             model.generate(prompts[0], max_new_tokens=40, eos_id=None, **context)
             first = len(captures)
             reused = model.generate(prompts[1], max_new_tokens=40, eos_id=None, temperature=0.0, **context)
@@ -759,7 +759,7 @@ class DecodeGraphTests(unittest.TestCase):
             parameter.data = parameter.data.clone()  # Nouvelle adresse : les graphes doivent être recapturés.
             model.generate(prompts[0], max_new_tokens=40, eos_id=None, **context)
             self.assertGreater(len(captures), first)
-        with mock.patch.object(modules, "USE_DECODE_GRAPHS", False):
+        with mock.patch.object(decode_graphs, "USE_DECODE_GRAPHS", False):
             self.assertTrue(torch.equal(reused, model.generate(prompts[1], max_new_tokens=40, eos_id=None,
                                                                temperature=0.0, **context)))
             self.assertTrue(torch.equal(short, model.generate(prompts[2], max_new_tokens=4, eos_id=None,
@@ -770,7 +770,7 @@ class DecodeGraphTests(unittest.TestCase):
         # Logits de 12 pas imposés, avec convolution, Gated DeltaNet, TTT et mémoire : un état du cache
         # relu au pas suivant ne doit pas être écrasé par un autre graphe (ancienne mémoire partagée).
         # Deux itérations latentes : chaque bloc passe deux fois par token, avec deux emplacements de cache.
-        import blue.modules as modules
+        import blue.decode_graphs as decode_graphs
         # Routage en profondeur, hyper-connexions et MLA (valeurs croisées None) : graphes sans chemin rapide d'attention.
         variants = ((1, {}), (2, {}), (1, dict(depth_routing_capacity=0.6, residual_streams=2, kv_lora_rank=16)))
         for steps, extra in variants:
@@ -788,7 +788,7 @@ class DecodeGraphTests(unittest.TestCase):
                 runs = []
                 for use in (True, False):
                     logits = []
-                    with torch.inference_mode(), modules.decode_graphs(use):
+                    with torch.inference_mode(), decode_graphs.decode_graphs(use):
                         output = model(prompt, use_cache=True, images=batch["images"], series=batch["series"])
                         for step in range(forced.size(1)):
                             output = model(forced[:, step:step + 1], cache=output.cache, use_cache=True)
@@ -797,8 +797,8 @@ class DecodeGraphTests(unittest.TestCase):
                 torch.testing.assert_close(runs[0], runs[1], rtol=0.0, atol=0.0)
 
     def test_failed_capture_falls_back_to_eager_execution(self):
-        import blue.modules as modules
-        graphs = modules.DecodeGraphs()
+        import blue.decode_graphs as decode_graphs
+        graphs = decode_graphs.DecodeGraphs()
 
         def segment(x):
             if torch.cuda.is_current_stream_capturing():

@@ -13,7 +13,7 @@ from torch import distributed as dist
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from . import modules as blue_modules
+from . import decode_graphs as blue_graphs
 from .audio import AudioEncoder
 from .config import BlueConfig
 from .distributed_alignment import distributed_alignment_loss
@@ -156,7 +156,7 @@ def _with_decode_graphs(method):
     """Rejouer en CUDA graphs la seconde moitié des blocs pendant la génération sur GPU."""
     @functools.wraps(method)
     def wrapper(self, input_ids, *args, **kwargs):
-        enabled = blue_modules.USE_DECODE_GRAPHS and input_ids.is_cuda
+        enabled = blue_graphs.USE_DECODE_GRAPHS and input_ids.is_cuda
         graphs = None
         if enabled:
             # Graphes conservés tant que les paramètres et tampons gardent adresses, formes et types ; hors du
@@ -164,14 +164,14 @@ def _with_decode_graphs(method):
             signature = tuple((t.data_ptr(), t.shape, t.dtype) for t in (*self.parameters(), *self.buffers()))
             stored = _DECODE_GRAPHS.get(self)
             if stored is None or stored[0] != signature:
-                stored = _DECODE_GRAPHS[self] = (signature, blue_modules.DecodeGraphs())
+                stored = _DECODE_GRAPHS[self] = (signature, blue_graphs.DecodeGraphs())
             graphs = stored[1]
         # Nouvelles captures amorties seulement sur des générations assez longues.
-        allow_capture = kwargs.get("max_new_tokens", 64) >= blue_modules.DECODE_GRAPH_MIN_TOKENS
+        allow_capture = kwargs.get("max_new_tokens", 64) >= blue_graphs.DECODE_GRAPH_MIN_TOKENS
         # Captures, mémoire commune et flux d'échauffement sur le GPU du modèle (--device cuda:1), pas sur le
         # GPU courant : sinon les captures échoueraient et le décodage retomberait sur l'exécution normale.
         device = torch.cuda.device(input_ids.device) if enabled else contextlib.nullcontext()
-        with device, blue_modules.decode_graphs(enabled, graphs, allow_capture=allow_capture):
+        with device, blue_graphs.decode_graphs(enabled, graphs, allow_capture=allow_capture):
             return method(self, input_ids, *args, **kwargs)
     return wrapper
 
@@ -1159,7 +1159,7 @@ class Blue(nn.Module):
         ``forward`` pour ses sorties utiles à la génération : logits [B, 1, V] et cache suivant. Le token
         provient de l'échantillonnage (dans le vocabulaire), la passe est dense (pas de masque après le prompt).
         """
-        graphs = blue_modules._active_decode_graphs
+        graphs = blue_graphs.active_graphs()
         c = self.config
         steps = c.latent_reasoning_steps if reasoning_steps is None else reasoning_steps
         if (graphs is None or not graphs.static_kv or not isinstance(cache, ModelCache) or token.ndim != 2
@@ -1591,7 +1591,7 @@ class Blue(nn.Module):
             uncond_ctx = {"attention_mask": context["attention_mask"]} if "attention_mask" in context else {}
             # Boucle d'échantillonnage : chaque cache n'est relu qu'au pas suivant, ses clés et valeurs peuvent
             # vivre dans des tampons de capacité fixe (cœur de l'attention rejoué en graphe).
-            graphs = blue_modules._active_decode_graphs
+            graphs = blue_graphs.active_graphs()
             if graphs is not None:
                 graphs.static_kv = True
                 graphs.kv_epoch += 1
@@ -1650,7 +1650,7 @@ class Blue(nn.Module):
                     result = result[:, :input_ids.size(1) + done_step + 1]
             return result
         finally:
-            graphs = blue_modules._active_decode_graphs
+            graphs = blue_graphs.active_graphs()
             if graphs is not None:
                 graphs.static_kv = False
             self.train(was_training)

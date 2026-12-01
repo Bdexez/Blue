@@ -324,7 +324,7 @@ with torch.inference_mode():
 
 | Area | Files |
 | :--- | :--- |
-| **Core & Configuration** | [`model.py`](blue/model.py), [`modules.py`](blue/modules.py), [`config.py`](blue/config.py), [`tokenizer.py`](blue/tokenizer.py), [`ngram.py`](blue/ngram.py) |
+| **Core & Configuration** | [`model.py`](blue/model.py), [`modules.py`](blue/modules.py), [`decode_graphs.py`](blue/decode_graphs.py), [`config.py`](blue/config.py), [`tokenizer.py`](blue/tokenizer.py), [`ngram.py`](blue/ngram.py) |
 | **Sequence, Memory & Geometry** | [`ssm.py`](blue/ssm.py), [`ttt.py`](blue/ttt.py), [`sparse_attention.py`](blue/sparse_attention.py), [`hyper_connections.py`](blue/hyper_connections.py), [`memory.py`](blue/memory.py), [`hyperbolic.py`](blue/hyperbolic.py), [`fsq.py`](blue/fsq.py) |
 | **CUDA Triton kernels** | [`ssm_triton.py`](blue/ssm_triton.py), [`ttt_triton.py`](blue/ttt_triton.py), [`memory_triton.py`](blue/memory_triton.py), [`sinkhorn_triton.py`](blue/sinkhorn_triton.py), [`norm_triton.py`](blue/norm_triton.py), [`swiglu_triton.py`](blue/swiglu_triton.py), [`moe_triton.py`](blue/moe_triton.py) |
 | **Multimodal Encoders** | [`audio.py`](blue/audio.py), [`graph.py`](blue/graph.py), [`pointcloud.py`](blue/pointcloud.py), [`tabular.py`](blue/tabular.py), [`video.py`](blue/video.py), [`spectral.py`](blue/spectral.py), [`wavelet.py`](blue/wavelet.py), [`ragged.py`](blue/ragged.py) (batched variable-length rows) |
