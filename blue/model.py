@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import dataclasses
 from dataclasses import dataclass
 import functools
@@ -49,6 +50,20 @@ class ModelCache:
     dense: bool | None = None
     # Padding à gauche de chaque ligne, retiré des positions absolues (None : aucun).
     position_shift: torch.Tensor | None = None
+
+
+# Tokens que ``generate`` vient d'échantillonner (toujours dans le vocabulaire) : ``_validate`` ne les relit pas,
+# ce qui évite une synchronisation par pas de décodage.
+_SAMPLED_IDS = contextvars.ContextVar("blue_sampled_ids", default=None)
+
+
+@contextlib.contextmanager
+def _sampled_ids(tokens):
+    marker = _SAMPLED_IDS.set(tokens)
+    try:
+        yield tokens
+    finally:
+        _SAMPLED_IDS.reset(marker)
 
 
 # Intervalle, en pas, de la lecture par l'hôte de la fin de toutes les lignes pendant la génération (une
@@ -396,7 +411,7 @@ class Blue(nn.Module):
         if input_ids is not None:
             if input_ids.ndim != 2 or input_ids.dtype != torch.long or input_ids.size(1) < 1:
                 raise ValueError("input_ids doit être un tenseur long non vide [B, T]")
-            if ((input_ids < 0) | (input_ids >= c.vocab_size)).any():
+            if input_ids is not _SAMPLED_IDS.get() and ((input_ids < 0) | (input_ids >= c.vocab_size)).any():
                 raise ValueError("Identifiant de token hors vocabulaire")
             offset = 0 if cache is None else cache.offset
             if input_ids.size(1) + offset > c.max_seq_len:
@@ -666,7 +681,7 @@ class Blue(nn.Module):
         return (state + torch.sigmoid(self.reasoning_gate) * fused + step_vec) * mask
 
     def _run_decoder_stack(self, x_raw, valid, latents, *, offset=0, cache=None, use_cache=False,
-                           reasoning_steps=None):
+                           reasoning_steps=None, all_valid=False):
         steps = self.config.latent_reasoning_steps if reasoning_steps is None else reasoning_steps
         initial = self._expand_streams(x_raw)
         x = initial
@@ -677,7 +692,8 @@ class Blue(nn.Module):
         halt_hazards = [] if adaptive else None
         # Une seule synchronisation par passe : toutes les positions de la passe, et celles du cache, sont-elles
         # valides ? (Au décodage d'un lot avec padding à gauche, seules les premières le sont.)
-        inputs_dense = bool(valid.all())
+        # all_valid : sans masque fourni, connu sans lire ``valid`` (aucune synchronisation au décodage).
+        inputs_dense = all_valid or bool(valid.all())
         dense = inputs_dense and (cache is None or cache.dense is True)
         if cache is not None:
             position_shift = cache.position_shift
@@ -761,7 +777,7 @@ class Blue(nn.Module):
         next_memory = None
         if self.episodic_memory is not None:
             prev_mem = None if cache is None else cache.episodic_memory
-            collapsed, next_memory = self.episodic_memory(collapsed, valid, prev_mem)
+            collapsed, next_memory = self.episodic_memory(collapsed, valid, prev_mem, dense=inputs_dense)
         out_hidden = self.norm(collapsed)
         if self.embed_skip_gate is not None:
             skip = torch.sigmoid(self.embed_skip_gate).to(out_hidden.dtype) * self.embed_skip_norm(x_raw)
@@ -879,7 +895,7 @@ class Blue(nn.Module):
         (hidden, balance_losses, z_losses, depth_losses, entropy_losses, ponder_kl, usage, next_layers, next_memory,
          dense, position_shift) = self._run_decoder_stack(
             x, valid, latents, offset=offset, cache=cache, use_cache=use_cache,
-            reasoning_steps=reasoning_steps,
+            reasoning_steps=reasoning_steps, all_valid=input_ids is None or attention_mask is None,
         )
         logits = self._lm_logits(hidden) if input_ids is not None else None
         if input_ids is None:
@@ -1584,16 +1600,18 @@ class Blue(nn.Module):
                 # Après le prompt : un pas entier rejoué en un graphe quand le modèle s'y prête.
                 stepped = None if step == 0 else self._graphed_decode_step(cur_in, cache, reasoning_steps)
                 if stepped is None:
-                    output = self(cur_in, cache=cache, use_cache=True, reasoning_steps=reasoning_steps,
-                                  **(context if step == 0 else {}))
+                    with _sampled_ids(None if step == 0 else cur_in):
+                        output = self(cur_in, cache=cache, use_cache=True, reasoning_steps=reasoning_steps,
+                                      **(context if step == 0 else {}))
                     stepped = output.logits, output.cache
                 raw_logits, cache = stepped[0][:, -1], stepped[1]
                 if use_cfg:
                     stepped = None if step == 0 else self._graphed_decode_step(cur_in, uncond_cache, reasoning_steps)
                     if stepped is None:
-                        uncond_out = self(cur_in, cache=uncond_cache, use_cache=True,
-                                          reasoning_steps=reasoning_steps,
-                                          **(uncond_ctx if step == 0 else {}))
+                        with _sampled_ids(None if step == 0 else cur_in):
+                            uncond_out = self(cur_in, cache=uncond_cache, use_cache=True,
+                                              reasoning_steps=reasoning_steps,
+                                              **(uncond_ctx if step == 0 else {}))
                         stepped = uncond_out.logits, uncond_out.cache
                     uncond_cache = stepped[1]
                     u_logits = stepped[0][:, -1].float()
@@ -1862,15 +1880,19 @@ class Blue(nn.Module):
         cache = self._reorder_cache(
             output.cache, torch.zeros(width, dtype=torch.long, device=device),
         )
-        for _ in range(1, max_new_tokens):
-            if eos_id is not None and bool(finished.all()):
+        for step in range(1, max_new_tokens):
+            # Fin de tous les faisceaux lue tous les EOS_CHECK_EVERY pas (une synchronisation) : après elle, chaque
+            # faisceau ne fait que se prolonger par eos_id, sans changer de score ni de longueur, et la sortie est
+            # coupée par beam_lengths : même résultat qu'un arrêt immédiat.
+            if eos_id is not None and step % EOS_CHECK_EVERY == 0 and bool(finished.all()):
                 break
-            out = self(seqs[:, -1:], cache=cache, use_cache=True, reasoning_steps=reasoning_steps)
+            with _sampled_ids(seqs[:, -1:]) as last:
+                out = self(last, cache=cache, use_cache=True, reasoning_steps=reasoning_steps)
             next_cache = out.cache
             step_scores = self._apply_penalties(out.logits[:, -1], seqs, **penalties)
             _mask_reserved(step_scores)
             step_lp = step_scores.log_softmax(-1)
-            if eos_id is not None and bool(finished.any()):
+            if eos_id is not None:  # Sans effet tant qu'aucun faisceau n'a fini (pas de synchronisation).
                 eos_row = torch.full_like(step_lp[0], -torch.inf)
                 eos_row[eos_id] = 0.0
                 step_lp = torch.where(finished[:, None], eos_row[None, :], step_lp)
