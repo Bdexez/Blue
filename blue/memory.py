@@ -62,7 +62,9 @@ class EpisodicMemoryBank(nn.Module):
             self.surprise_scale.fill_(0.5)
             self.read_gate.fill_(-1.0)
 
-    def forward(self, x: torch.Tensor, valid: torch.Tensor, memory: torch.Tensor | None = None):
+    def forward(self, x: torch.Tensor, valid: torch.Tensor, memory: torch.Tensor | None = None, *,
+                dense: bool | None = None):
+        """dense : indication, connue de l'appelant, que toutes les positions sont valides (aucune synchronisation)."""
         b, t, d = x.shape
         h = self.in_norm(x)
         q_all = self.read_q(h).view(b, t, self.n_heads, self.head_dim)
@@ -89,7 +91,7 @@ class EpisodicMemoryBank(nn.Module):
             else:
                 mem = memory.float()
 
-            dense = bool(valid.all())
+            dense = bool(valid.all()) if dense is None else dense
             queries = q_f * scale_inv  # [B, T, H, Dh]
             addr = torch.softmax(addr_f, dim=-1)
             if triton_ready(x) and self.use_triton:

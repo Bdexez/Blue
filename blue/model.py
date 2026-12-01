@@ -1144,8 +1144,9 @@ class Blue(nn.Module):
         steps = c.latent_reasoning_steps if reasoning_steps is None else reasoning_steps
         if (graphs is None or not graphs.static_kv or not isinstance(cache, ModelCache) or token.ndim != 2
                 or token.size(1) != 1
-                or steps != 1 or c.residual_streams != 1 or self.ngram is not None or self.episodic_memory is not None
-                or self.ponder_halt is not None or cache.offset + 1 > c.max_seq_len):
+                or steps != 1 or c.residual_streams != 1 or self.ngram is not None or self.ponder_halt is not None
+                or cache.offset + 1 > c.max_seq_len
+                or (self.episodic_memory is not None and cache.episodic_memory is None)):
             return None
         probe = self.embedding.weight[:1].expand(token.size(0), 1, -1)
         if not all(block._static_ready(probe) for block in self.blocks):
@@ -1155,22 +1156,25 @@ class Blue(nn.Module):
                                           cache.position_shift)
                     for index, block in enumerate(self.blocks)]
         states = [state for layer in cache.layers for state in (layer.conv_state, layer.ssm_state, layer.ttt_state)]
+        states.append(cache.episodic_memory)  # None sans mémoire épisodique.
         _, ones = graphs.step_tensors(offset, token.size(0), token.device)
         fixed = [ones, *(tensor for _, _, _, layer_fixed in prepared for tensor in layer_fixed)]
         key = ("step", tuple(index for index, *_ in prepared))
-        out = graphs.run(key, self._decode_step_compute, (token, *states), tuple(fixed), keep=tuple(range(1, 1 + len(states))),
+        # États suivants laissés dans les sorties du graphe : seul le dernier cache de la boucle est relu, et ses états
+        # sont recopiés en entrée avant le rejeu suivant (chaque lignée de cache a son propre graphe).
+        out = graphs.run(key, self._decode_step_compute, (token, *states), tuple(fixed),
                          layer_inputs=tuple(len(layer_fixed) for *_, layer_fixed in prepared))
-        logits, next_states = out[0], out[1:]
+        logits, next_states, next_memory = out[0], out[1:-1], out[-1]
         layers = [block._static_cache(buffer, context_kv, next_states[3 * index:3 * index + 3], offset)
                   for index, (block, (_, buffer, context_kv, _)) in enumerate(zip(self.blocks, prepared))]
-        next_cache = dataclasses.replace(cache, layers=layers, offset=offset + 1)
+        next_cache = dataclasses.replace(cache, layers=layers, offset=offset + 1, episodic_memory=next_memory)
         return logits, next_cache
 
     def _decode_step_compute(self, token, *tensors, layer_inputs):
         """Calcul d'un pas (``_graphed_decode_step``) : états des blocs, validité du pas (toutes vraies), puis les
         entrées fixes de chaque bloc."""
         n_states = 3 * len(self.blocks)
-        states, valid, fixed = tensors[:n_states], tensors[n_states], tensors[n_states + 1:]
+        states, memory, valid, fixed = tensors[:n_states], tensors[n_states], tensors[n_states + 1], tensors[n_states + 2:]
         x_raw = self.embedding(token)
         x = self._prepare_reasoning_step(x_raw, x_raw, valid, 0)
         next_states, start = [], 0
@@ -1179,11 +1183,13 @@ class Blue(nn.Module):
                                                                          *fixed[start:start + count])
             next_states.extend(block_states)
             start += count
+        if self.episodic_memory is not None:
+            x, memory = self.episodic_memory(x, valid, memory, dense=True)
         out_hidden = self.norm(x)
         if self.embed_skip_gate is not None:
             skip = torch.sigmoid(self.embed_skip_gate).to(out_hidden.dtype) * self.embed_skip_norm(x_raw)
             out_hidden = (out_hidden + skip) * valid.unsqueeze(-1)
-        return (self._lm_logits(out_hidden), *next_states)
+        return (self._lm_logits(out_hidden), *next_states, memory)
 
     def _lm_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = self.lm_head(hidden)
