@@ -1898,9 +1898,7 @@ class DecoderBlock(nn.Module):
         step_dense = dense is True or inputs_dense is True
         graphs = _active_decode_graphs
         if (graphs is not None and graphs.static_kv and use_cache and cache is not None and x.size(1) == 1
-                and (dense is True or inputs_dense is True) and self.hc_attn is None and x.dtype in _DECODE_DTYPES
-                and not torch.is_autocast_enabled(x.device.type)
-                and self.attn._plain_decode() and not auxiliary and self.moe._decode_kernel_ready(x)):
+                and (dense is True or inputs_dense is True) and not auxiliary and self._static_ready(x)):
             # Clés invalides du cache (padding à gauche d'un lot) masquées par la validité des tampons KV ;
             # positions RoPE décalées ligne par ligne dans le graphe.
             return self._decode_static(graphs, graph_slot, x, valid, context, cache, offset, position_shift)
@@ -1964,9 +1962,14 @@ class DecoderBlock(nn.Module):
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
                                   v_first, q_first, entropy)
 
-    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset, position_shift=None):
-        """Un token sur caches KV de capacité fixe : tout le bloc (norme, q/k/v, attention, mélange, attention
-        croisée, experts) rejoué en un seul graphe."""
+    def _static_ready(self, x):
+        """Bloc servi par le décodage sur caches KV de capacité fixe (bloc rejoué en un graphe)."""
+        return (self.hc_attn is None and x.dtype in _DECODE_DTYPES and not torch.is_autocast_enabled(x.device.type)
+                and self.attn._plain_decode() and self.moe._decode_kernel_ready(x))
+
+    def _static_prepare(self, graphs, graph_slot, x, context, cache, offset, position_shift):
+        """Préparer un pas sur caches KV fixes (hors graphe) : tables RoPE, tampons prêts à recevoir le token,
+        entrées fixes du graphe. Renvoie (indice du tampon, tampon, clés et valeurs du contexte, entrées fixes)."""
         rope = self.attn.rope
         rope._phase_tables(0, offset + 1, x.device, x.dtype)
         positions, ones = graphs.step_tensors(offset, x.size(0), x.device)
@@ -1976,15 +1979,28 @@ class DecoderBlock(nn.Module):
             context_kv = self.cross.project_context(context)
         index, buffer = graphs.kv_buffer((id(self.attn), graph_slot), cache, self.attn.window,
                                          (context, *context_kv, position_shift))
-        out = graphs.run((id(self), graph_slot, "block", index), self._decode_block_static,
-                         (x, cache.conv_state, cache.ssm_state, cache.ttt_state),
-                         (*rope._tables[2:], buffer.key, buffer.value, buffer.valid, buffer.start, positions, ones,
-                          *buffer.context), keep=(1, 2, 3))
+        fixed = (*rope._tables[2:], buffer.key, buffer.value, buffer.valid, buffer.start, positions, ones,
+                 *buffer.context)
+        return index, buffer, context_kv, fixed
+
+    @staticmethod
+    def _static_cache(buffer, context_kv, states, offset):
+        """Cache du bloc après un pas sur tampons fixes : vues chronologiques des tampons, états suivants."""
         buffer.length += 1
-        x, conv_state, ssm_state, ttt_state, balance, z_loss, usage, depth_loss, entropy = out
         k, v, key_valid, _, _ = buffer.view()
-        next_cache = LayerCache(k, v, key_valid, conv_state, offset + 1 - k.size(-2), *context_kv,
-                                ssm_state=ssm_state, ttt_state=ttt_state)
+        conv_state, ssm_state, ttt_state = states
+        return LayerCache(k, v, key_valid, conv_state, offset + 1 - k.size(-2), *context_kv,
+                          ssm_state=ssm_state, ttt_state=ttt_state)
+
+    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset, position_shift=None):
+        """Un token sur caches KV de capacité fixe : tout le bloc (norme, q/k/v, attention, mélange, attention
+        croisée, experts) rejoué en un seul graphe."""
+        index, buffer, context_kv, fixed = self._static_prepare(graphs, graph_slot, x, context, cache, offset,
+                                                                position_shift)
+        out = graphs.run((id(self), graph_slot, "block", index), self._decode_block_static,
+                         (x, cache.conv_state, cache.ssm_state, cache.ttt_state), fixed, keep=(1, 2, 3))
+        x, conv_state, ssm_state, ttt_state, balance, z_loss, usage, depth_loss, entropy = out
+        next_cache = self._static_cache(buffer, context_kv, (conv_state, ssm_state, ttt_state), offset)
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss, None, None, entropy)
 
     def _decode_block_static(self, x, conv_prev, ssm_prev, ttt_prev, cos_table, sin_table, rotation, key_buf,
