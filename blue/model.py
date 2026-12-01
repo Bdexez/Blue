@@ -653,8 +653,10 @@ class Blue(nn.Module):
         adaptive = self.ponder_halt is not None and steps > 1
         step_states = [] if adaptive else None
         halt_hazards = [] if adaptive else None
-        # Une seule synchronisation par passe : toutes les positions (et le cache) sont-elles valides ?
-        dense = bool(valid.all()) and (cache is None or cache.dense is True)
+        # Une seule synchronisation par passe : toutes les positions de la passe, et celles du cache, sont-elles
+        # valides ? (Au décodage d'un lot avec padding à gauche, seules les premières le sont.)
+        inputs_dense = bool(valid.all())
+        dense = inputs_dense and (cache is None or cache.dense is True)
         if cache is not None:
             position_shift = cache.position_shift
         elif dense:
@@ -685,7 +687,7 @@ class Blue(nn.Module):
                         x, valid, latents, offset=offset,
                         cache=None if cache is None else cache.layers[cache_slot],
                         use_cache=use_cache, v0=v0, q0=q0, dense=dense, position_shift=position_shift,
-                        auxiliary=not use_cache, graph_slot=cache_slot,
+                        auxiliary=not use_cache, graph_slot=cache_slot, inputs_dense=inputs_dense,
                     )
                     if use_cache:
                         next_layers.append(result.cache)

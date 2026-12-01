@@ -664,10 +664,15 @@ class DecodeGraphTests(unittest.TestCase):
             batch = synthetic_batch(model.config, batch_size=2, device="cuda")
             prompt = torch.randint(4, 200, (2, 6), device="cuda")
             context = dict(images=batch["images"], series=batch["series"])
-            # Guidage sans contexte et décodage spéculatif : un second cache traverse les mêmes blocs.
+            # Guidage sans contexte et décodage spéculatif : un second cache traverse les mêmes blocs. Padding à
+            # gauche : clés invalides dans le cache et positions RoPE décalées par ligne.
+            padded = torch.ones_like(prompt, dtype=torch.bool)
+            padded[1, :2] = False
             for kwargs in (dict(temperature=0.0), dict(temperature=0.9), dict(temperature=0.0, beam_width=3),
-                           dict(temperature=0.9, context_guidance_scale=1.5), dict(temperature=0.9, speculative=True)):
-                with self.subTest(changes=changes, **kwargs):
+                           dict(temperature=0.9, context_guidance_scale=1.5), dict(temperature=0.9, speculative=True),
+                           dict(temperature=0.0, attention_mask=padded)):
+                with self.subTest(changes=changes, **{k: v for k, v in kwargs.items() if k != "attention_mask"},
+                                  padded="attention_mask" in kwargs):
                     outputs = []
                     for use in (True, False):
                         captures.clear()
@@ -698,6 +703,34 @@ class DecodeGraphTests(unittest.TestCase):
             fresh.generate(prompt[:1], max_new_tokens=modules.DECODE_GRAPH_MIN_TOKENS - 1, eos_id=None,
                            images=context["images"][:1], series=context["series"][:1])
         self.assertFalse(captures)
+
+    def test_fixed_capacity_kv_decoding_matches_eager_logits(self):
+        # Pas forcés sur caches KV de capacité fixe, lot avec padding à gauche (clés invalides, positions RoPE
+        # décalées par ligne), petites fenêtres et petite marge (compactages, doublement des couches globales).
+        from unittest import mock
+        import blue.modules as modules
+        torch.manual_seed(0)
+        model = Blue(replace(BlueConfig.preset("tiny"), sliding_window=3, global_every=2)).cuda().eval()
+        ids = torch.randint(4, 200, (2, 16), device="cuda")
+        mask = torch.ones(2, 6, dtype=torch.bool, device="cuda")
+        mask[1, :2] = False
+
+        def run(use):
+            graphs = modules.DecodeGraphs()
+            with torch.inference_mode(), mock.patch.object(modules, "STATIC_KV_SLACK", 2), \
+                    modules.decode_graphs(use, graphs):
+                graphs.static_kv = use
+                out = model(ids[:, :6], attention_mask=mask, use_cache=True)
+                cache, logits = out.cache, []
+                for i in range(6, 16):
+                    out = model(ids[:, i:i + 1], cache=cache, use_cache=True)
+                    cache = out.cache
+                    logits.append(out.logits)
+            return torch.cat(logits, 1), graphs
+
+        (graphed, graphs), (eager, _) = run(True), run(False)
+        self.assertTrue(any(key[0][2] == "block" and entry != "eager" for key, entry in graphs.entries.items()))
+        torch.testing.assert_close(graphed, eager, rtol=0.0, atol=1e-5)
 
     def test_decode_graphs_are_reused_until_parameters_change(self):
         import copy

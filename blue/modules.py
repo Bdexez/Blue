@@ -541,7 +541,8 @@ class GroupedQueryAttention(nn.Module):
         b = x.size(0)
         q = self.q(x).view(b, 1, self.n_heads, self.head_dim).transpose(1, 2)
         k, v = self.kv(x).view(b, 1, 2, self.n_kv_heads, self.head_dim).unbind(2)
-        rotation = table[positions]
+        # Une position commune [1] ou une par ligne [B] (padding à gauche) : rotation [B ou 1, 1, 1, D/2].
+        rotation = table[positions].view(-1, 1, 1, table.size(-1))
 
         def rotate(values):
             pairs = values.reshape(*values.shape[:-1], -1, 2)
@@ -1871,15 +1872,18 @@ class DecoderBlock(nn.Module):
                 self.ls_moe.fill_(self.ls_init)
 
     def forward(self, x, valid, context, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
-                position_shift=None, auxiliary=True, graph_slot=None):
-        """graph_slot : emplacement de cache du passage (itérations latentes), qui distingue ses graphes de décodage."""
+                position_shift=None, auxiliary=True, graph_slot=None, inputs_dense=None):
+        """graph_slot : emplacement de cache du passage (itérations latentes), qui distingue ses graphes de décodage ;
+        inputs_dense : toutes les positions de ``x`` sont valides (``dense`` exige aussi celles du cache)."""
         h_post_res = None
         project_attention = False  # Projection de sortie de l'attention laissée au graphe du mélange.
         graphs = _active_decode_graphs
         if (graphs is not None and graphs.static_kv and use_cache and cache is not None and x.size(1) == 1
-                and dense is True and position_shift is None and self.hc_attn is None and x.dtype == torch.float32
+                and (dense is True or inputs_dense is True) and self.hc_attn is None and x.dtype == torch.float32
                 and self.attn._plain_decode() and not auxiliary and self.moe._decode_kernel_ready(x)):
-            return self._decode_static(graphs, graph_slot, x, valid, context, cache, offset)
+            # Clés invalides du cache (padding à gauche d'un lot) masquées par la validité des tampons KV ;
+            # positions RoPE décalées ligne par ligne dans le graphe.
+            return self._decode_static(graphs, graph_slot, x, valid, context, cache, offset, position_shift)
         if (graphs is not None and cache is not None and x.size(1) == 1 and dense is True and position_shift is None
                 and self.hc_attn is None and x.dtype == torch.float32 and self.attn._plain_decode()):
             # Décodage : norme d'entrée, projections et RoPE rejouées en graphe ; cache et SDPA, de taille
@@ -1939,7 +1943,7 @@ class DecoderBlock(nn.Module):
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss,
                                   v_first, q_first, entropy)
 
-    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset):
+    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset, position_shift=None):
         """Un token sur caches KV de capacité fixe : tout le bloc (norme, q/k/v, attention, mélange, attention
         croisée, experts) rejoué en un seul graphe."""
         rope = self.attn.rope
@@ -1949,7 +1953,8 @@ class DecoderBlock(nn.Module):
             context_kv = cache.context_key, cache.context_value
         else:
             context_kv = self.cross.project_context(context)
-        index, buffer = graphs.kv_buffer((id(self.attn), graph_slot), cache, self.attn.window, (context, *context_kv))
+        index, buffer = graphs.kv_buffer((id(self.attn), graph_slot), cache, self.attn.window,
+                                         (context, *context_kv, position_shift))
         out = graphs.run((id(self), graph_slot, "block", index), self._decode_block_static,
                          (x, cache.conv_state, cache.ssm_state, cache.ttt_state),
                          (rope._tables[4], buffer.key, buffer.value, buffer.valid, buffer.start, positions, ones,
@@ -1962,8 +1967,10 @@ class DecoderBlock(nn.Module):
         return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss, None, None, entropy)
 
     def _decode_block_static(self, x, conv_prev, ssm_prev, ttt_prev, table, key_buf, value_buf, valid_buf, start,
-                             positions, valid, context, context_k, context_v):
-        h, q, k, v = self._decode_attention_inputs(x, positions, table)
+                             positions, valid, context, context_k, context_v, shift):
+        # Positions RoPE comptées depuis le premier token valide de chaque ligne (padding à gauche).
+        rope_positions = positions if shift is None else (positions - shift).clamp_min(0)
+        h, q, k, v = self._decode_attention_inputs(x, rope_positions, table)
         attention, = self.attn._decode_attend_static(q, k, v, valid, positions, key_buf, value_buf, valid_buf, start)
         x, conv_state, ssm_state, ttt_state = self._mix(x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, None, None,
                                                         dense=True, project_attention=True)
