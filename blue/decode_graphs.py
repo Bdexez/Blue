@@ -14,9 +14,10 @@ import torch
 # formes fixes pour un token et, servie par les noyaux sans synchronisation, se capture une fois
 # par génération puis se rejoue en un seul lancement. Désactivable pour les tests.
 USE_DECODE_GRAPHS = True
-# Les captures (trois graphes par bloc) coûtent environ 50 ms par génération pour le preset small :
-# 78 contre 28 ms pour 4 tokens, équilibre vers 16, 200 contre 380 ms pour 64 et 605 contre 1 517 ms pour 256.
-DECODE_GRAPH_MIN_TOKENS = 32
+# Nombre de tokens demandés à partir duquel une génération capture ses graphes (ensuite réutilisés d'un appel à
+# l'autre). Premier appel, avec ou sans capture : small (pas entier en un graphe) 41 contre 22 ms pour 2 tokens,
+# 49 contre 62 pour 8, 61 contre 117 pour 16 ; hyper 1 180 contre 1 120 ms pour 6 tokens, 1 272 contre 1 490 pour 8.
+DECODE_GRAPH_MIN_TOKENS = 8
 _active = None  # DecodeGraphs actifs (decode_graphs) ou None.
 
 
