@@ -985,6 +985,10 @@ def main(argv=None):
         # cuBLAS exige cet espace de travail fixe pour des réductions reproductibles.
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.use_deterministic_algorithms(True)
+        # Le remplissage par NaN de chaque allocation non initialisée (actif par défaut avec les algorithmes
+        # déterministes) sert à déceler des lectures de mémoire non écrite, pas au déterminisme des calculs :
+        # plus de mille noyaux par pas small (51 contre 45 ms par pas), sans effet sur les résultats.
+        torch.utils.deterministic.fill_uninitialized_memory = False
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
     if args.command == "prepare-series":
