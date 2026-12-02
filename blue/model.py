@@ -1445,16 +1445,23 @@ class Blue(nn.Module):
         """Sélectionner les lignes ``beam_idx`` de chaque tenseur du cache.
 
         Le parcours générique des champs (couches, contexte de l'adaptateur...)
-        évite qu'un champ ajouté à l'une des structures soit oublié ici.
+        évite qu'un champ ajouté à l'une des structures soit oublié ici. Clés et valeurs d'une couche rangées
+        dans un tampon de capacité fixe (décodage rejoué en graphes) y sont réordonnées en place.
         """
+        graphs = blue_graphs.active_graphs()
+        in_place = ("key", "value", "valid")
+
         def select(value):
             if isinstance(value, torch.Tensor):
                 return value.index_select(0, beam_idx)
             if isinstance(value, list):
                 return [select(element) for element in value]
             if dataclasses.is_dataclass(value):
+                kept = (isinstance(value, LayerCache) and graphs is not None and graphs.static_kv
+                        and graphs.reorder_kv(value, beam_idx))
                 return dataclasses.replace(value, **{field.name: select(getattr(value, field.name))
-                                                     for field in dataclasses.fields(value)})
+                                                     for field in dataclasses.fields(value)
+                                                     if not (kept and field.name in in_place)})
             return value  # Positions, indicateurs : identiques pour toutes les lignes.
 
         return select(cache)
@@ -1894,16 +1901,38 @@ class Blue(nn.Module):
         cache = self._reorder_cache(
             output.cache, torch.zeros(width, dtype=torch.long, device=device),
         )
+        # Comme la boucle d'échantillonnage : clés et valeurs dans des tampons de capacité fixe, réordonnés en
+        # place, et pas entier rejoué en un graphe quand le modèle s'y prête.
+        graphs = blue_graphs.active_graphs()
+        if graphs is not None:
+            graphs.static_kv = True
+            graphs.kv_epoch += 1
+        try:
+            return self._beam_steps(input_ids, seqs, beam_scores, beam_lengths, finished, cache,
+                                    max_new_tokens=max_new_tokens, beam_width=beam_width,
+                                    length_penalty=length_penalty, eos_id=eos_id,
+                                    reasoning_steps=reasoning_steps, penalties=penalties)
+        finally:
+            if graphs is not None:
+                graphs.static_kv = False
+
+    def _beam_steps(self, input_ids, seqs, beam_scores, beam_lengths, finished, cache, *, max_new_tokens,
+                    beam_width, length_penalty, eos_id, reasoning_steps, penalties):
+        vocab_size = self.config.vocab_size
         for step in range(1, max_new_tokens):
             # Fin de tous les faisceaux lue tous les EOS_CHECK_EVERY pas (une synchronisation) : après elle, chaque
             # faisceau ne fait que se prolonger par eos_id, sans changer de score ni de longueur, et la sortie est
             # coupée par beam_lengths : même résultat qu'un arrêt immédiat.
             if eos_id is not None and step % EOS_CHECK_EVERY == 0 and bool(finished.all()):
                 break
-            with _sampled_ids(seqs[:, -1:]) as last:
-                out = self(last, cache=cache, use_cache=True, reasoning_steps=reasoning_steps)
-            next_cache = out.cache
-            step_scores = self._apply_penalties(out.logits[:, -1], seqs, **penalties)
+            last = seqs[:, -1:]
+            stepped = self._graphed_decode_step(last, cache, reasoning_steps)
+            if stepped is None:
+                with _sampled_ids(last):
+                    out = self(last, cache=cache, use_cache=True, reasoning_steps=reasoning_steps)
+                stepped = out.logits, out.cache
+            next_cache = stepped[1]
+            step_scores = self._apply_penalties(stepped[0][:, -1], seqs, **penalties)
             _mask_reserved(step_scores)
             step_lp = step_scores.log_softmax(-1)
             if eos_id is not None:  # Sans effet tant qu'aucun faisceau n'a fini (pas de synchronisation).

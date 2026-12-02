@@ -844,6 +844,29 @@ class DecodeGraphTests(unittest.TestCase):
                            images=context["images"][:1], series=context["series"][:1])
         self.assertFalse(captures)
 
+    def test_beam_search_reorders_fixed_capacity_kv_in_place(self):
+        # Faisceaux réordonnés dans les tampons de capacité fixe (pas rejoués en graphes), avec compactage des
+        # couches à fenêtre et doublement des couches globales : même recherche qu'en exécution normale.
+        from unittest import mock
+        import blue.decode_graphs as decode_graphs
+        torch.manual_seed(0)
+        model = Blue(replace(BlueConfig.preset("tiny"), sliding_window=4, global_every=2)).cuda().eval()
+        ids = torch.randint(4, 200, (1, 10), device="cuda")
+        for options in (dict(beam_width=3, eos_id=None), dict(beam_width=4, eos_id=7, repetition_penalty=1.2)):
+            with self.subTest(**options), mock.patch.object(decode_graphs, "STATIC_KV_SLACK", 3):
+                original, reordered = decode_graphs.DecodeGraphs.reorder_kv, []
+
+                def record(graphs, cache, index):
+                    reordered.append(original(graphs, cache, index))
+                    return reordered[-1]
+
+                with mock.patch.object(decode_graphs.DecodeGraphs, "reorder_kv", record):
+                    graphed = model.generate(ids, max_new_tokens=30, temperature=0.0, **options)
+                self.assertTrue(any(reordered))
+                with mock.patch.object(decode_graphs, "USE_DECODE_GRAPHS", False):
+                    eager = model.generate(ids, max_new_tokens=30, temperature=0.0, **options)
+                self.assertTrue(torch.equal(graphed, eager))
+
     def test_fixed_capacity_kv_decoding_matches_eager_logits(self):
         # Pas forcés sur caches KV de capacité fixe, lot avec padding à gauche (clés invalides, positions RoPE
         # décalées par ligne), petites fenêtres et petite marge (compactages, doublement des couches globales).

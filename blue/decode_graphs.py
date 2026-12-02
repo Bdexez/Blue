@@ -83,6 +83,13 @@ class _StaticKV:
         self.length, self.start_pos = keep, self.start_pos + drop
         self.start.fill_(self.start_pos)
 
+    def reorder(self, index):
+        """Lignes ``index`` du lot (faisceaux retenus), en place : la vue du cache et les graphes restent valides."""
+        n = self.length
+        self.key[:, :, :n] = self.key[:, :, :n].index_select(0, index)
+        self.value[:, :, :n] = self.value[:, :, :n].index_select(0, index)
+        self.valid[:, :n] = self.valid[:, :n].index_select(0, index)
+
     def view(self):
         n = self.length
         return self.key[:, :, :n], self.value[:, :, :n], self.valid[:, :n], None, None
@@ -154,6 +161,15 @@ class DecodeGraphs:
             entry[0].fill_(offset)
             entry[2] = offset
         return entry[0], entry[1]
+
+    def reorder_kv(self, cache, index):
+        """Réordonner en place les lignes du tampon dont ``cache`` est la vue ; faux si aucun ne la contient."""
+        for buffers in self.kv.values():
+            for buffer in buffers:
+                if buffer.epoch == self.kv_epoch and buffer.holds(cache):
+                    buffer.reorder(index)
+                    return True
+        return False
 
     def kv_buffer(self, key, cache, window, context=()):
         """Indice et tampons KV de ``key`` prêts à recevoir le token suivant de ``cache``.
