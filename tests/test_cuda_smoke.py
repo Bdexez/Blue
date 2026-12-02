@@ -418,6 +418,38 @@ class TritonDecodeMoETests(unittest.TestCase):
             moe(x, torch.ones(1, 3, dtype=torch.bool, device="cuda"))[0].sum().backward()
 
 
+    def test_decode_kernel_reads_quantized_experts(self):
+        from unittest import mock
+        import blue.modules as modules
+        from blue.moe_triton import triton
+        from blue.quantize import quantize_model_int4, quantize_model_int8
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        # INT8 et INT4 (groupes de 32 et de 24, ne divisant pas toutes les dimensions), experts nuls, FP32 et BF16.
+        for quantize, options, dtype, n_null in ((quantize_model_int8, {}, torch.float32, 0),
+                                                 (quantize_model_int8, {}, torch.bfloat16, 2),
+                                                 (quantize_model_int4, {}, torch.float32, 1),
+                                                 (quantize_model_int4, {"group_size": 24}, torch.float32, 0),
+                                                 (quantize_model_int4, {}, torch.bfloat16, 0)):
+            with self.subTest(quantize=quantize.__name__, options=options, dtype=dtype, n_null=n_null):
+                torch.manual_seed(0)
+                config = replace(BlueConfig.preset("tiny"), moe_null_experts=n_null)
+                moe = modules.SparseMoE(config)
+                quantize(moe, min_numel=1, **options)
+                moe = moe.cuda().eval()
+                moe.router.to(dtype)
+                self.assertTrue(moe._quantized_experts())
+                x = torch.randn(2, 3, config.d_model, device="cuda", dtype=dtype)
+                valid = torch.ones(2, 3, dtype=torch.bool, device="cuda")
+                with torch.no_grad():
+                    with mock.patch.object(modules, "routed_experts", wraps=modules.routed_experts) as kernel:
+                        fused = moe(x, valid, auxiliary=False)
+                    self.assertTrue(kernel.called)
+                    with mock.patch.object(modules, "moe_triton_ready", return_value=False):
+                        loop = moe(x, valid, auxiliary=False)
+                tolerance = dict(rtol=2e-2, atol=2e-2) if dtype == torch.bfloat16 else dict(rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(fused[0], loop[0], **tolerance)
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class GroupedMuonTests(unittest.TestCase):
     def test_grouped_cuda_step_matches_the_parameter_loop(self):

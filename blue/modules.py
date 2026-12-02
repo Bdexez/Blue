@@ -15,6 +15,7 @@ from .hyper_connections import ManifoldHyperConnection
 from .hyperbolic import poincare_exp0, poincare_pairwise_distance
 from .decode_graphs import active_graphs
 from .moe_triton import routed_experts, triton_ready as moe_triton_ready
+from .quantize import Int4Linear, Int8Linear
 from .norm_triton import stable_rms_norm, triton_ready as stable_norm_triton_ready
 from .swiglu_triton import swiglu, triton_ready as swiglu_triton_ready
 from .sparse_attention import CompressedBlockSparseAttention
@@ -1194,7 +1195,26 @@ class SparseMoE(nn.Module):
     def _decode_kernel_ready(self, x) -> bool:
         """Le décodage de ``x`` [B, 1, ...] passera par le noyau Triton des experts, sans synchronisation."""
         rows = x.size(0) * x.size(1)
-        return moe_triton_ready(x.detach(), rows * self.top_k) and self._plain_experts()
+        return moe_triton_ready(x.detach(), rows * self.top_k) and self._kernel_experts()
+
+    def _kernel_experts(self) -> bool:
+        """Experts lisibles par le noyau Triton de décodage : flottants (``_plain_experts``) ou quantifiés."""
+        return self._plain_experts() or self._quantized_experts()
+
+    def _quantized_experts(self) -> bool:
+        """Experts SwiGLU sans KAN dont les deux projections sont des ``Int8Linear`` (ou ``Int4Linear`` d'un même
+        groupe) sans biais, aux tampons contigus."""
+        first = self.experts[0]
+        kind = type(first.up_gate)
+        if kind not in (Int8Linear, Int4Linear):
+            return False
+        fields = ("weight_packed", "weight_scale") if kind is Int4Linear else ("weight_int8", "weight_scale")
+        group = getattr(first.up_gate, "group_size", None)
+        return all(type(expert) is SwiGLU and expert.kan_coeffs is None
+                   and all(type(layer) is kind and layer.bias is None and getattr(layer, "group_size", None) == group
+                           and all(getattr(layer, name).is_contiguous() for name in fields)
+                           for layer in (expert.up_gate, expert.down))
+                   for expert in self.experts)
 
     def _plain_experts(self) -> bool:
         """Experts SwiGLU (KAN de même degré admis) sans DoRA ni quantification, tenseurs contigus d'un même type."""
@@ -1335,7 +1355,7 @@ class SparseMoE(nn.Module):
         # scatter_add plutôt que bincount, qui synchronise pour lire le maximum.
         slot_counts = flat_selected.new_zeros(self.total_slots).scatter_add_(
             0, flat_selected, torch.ones_like(flat_selected))
-        if moe_triton_ready(tokens, flat_selected.numel()) and self._plain_experts():
+        if moe_triton_ready(tokens, flat_selected.numel()) and self._kernel_experts():
             # Décodage sur CUDA : chaque créneau lit les poids de son expert, sans synchronisation.
             routed = routed_experts(tokens, self.experts, selected, weights, self.n_experts)
             return self._finish(x, flat, indices, mixed + routed.to(mixed.dtype), slot_counts, flat_selected,
