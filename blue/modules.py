@@ -54,6 +54,11 @@ class RMSNorm(nn.Module):
                 # Cas courant (poids fp32, entrée fp32 ou précision mixte) : un seul noyau
                 # fusionné, sans arrondi intermédiaire vers le dtype réduit de l'entrée.
                 return F.rms_norm(x.float(), x.shape[-1:], self.weight, eps=self.eps)
+            if x.dtype == self.weight.dtype:
+                # Modèle entier en BF16/FP16 : le noyau fusionné calcule en FP32 et n'arrondit qu'une fois, après le
+                # gain (erreur relative BF16 3.0e-3 contre 4.1e-3), en un noyau au lieu de quatre (décodage small en
+                # BF16 : 61 normes par token).
+                return F.rms_norm(x, x.shape[-1:], self.weight, eps=self.eps)
             normalized = F.rms_norm(x.float(), x.shape[-1:], eps=self.eps)
         elif stable_norm_triton_ready(x, self.eps):
             # Même mise à l'échelle par ligne, gain compris, en un noyau par passe au lieu d'une dizaine. Aussi

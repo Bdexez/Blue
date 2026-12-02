@@ -83,6 +83,26 @@ class StableRMSNormTests(unittest.TestCase):
             result.sum().backward()
             self.assertTrue(torch.isfinite(data.grad).all())
 
+    def test_reduced_precision_weights_round_once(self):
+        # Poids et entrée BF16/FP16 : calcul en FP32, un seul arrondi après le gain, gradients finis.
+        generator = torch.Generator().manual_seed(901)
+        x = torch.randn(4, 7, 64, generator=generator) * torch.logspace(-2, 2, 7)[:, None]
+        weight = 1 + 0.1 * torch.randn(64, generator=generator)
+        devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+        for device, dtype in [(device, dtype) for device in devices for dtype in (torch.bfloat16, torch.float16)]:
+            with self.subTest(device=device, dtype=dtype):
+                norm = RMSNorm(64).to(device=device, dtype=dtype)
+                with torch.no_grad():
+                    norm.weight.copy_(weight)
+                data = x.to(device=device, dtype=dtype).requires_grad_()
+                out = norm(data)
+                self.assertEqual(out.dtype, dtype)
+                reference = torch.nn.functional.rms_norm(data.detach().double(), (64,), eps=norm.eps) * norm.weight.double()
+                rounded = (reference.to(dtype).double() - reference).abs().max()
+                self.assertLessEqual((out.double() - reference).abs().max().item(), 2 * rounded.item())
+                out.sum().backward()
+                self.assertTrue(torch.isfinite(data.grad).all())
+
     def test_model_compatibility_cache_and_checkpoint_override(self):
         config = BlueConfig.preset('tiny')
         torch.manual_seed(432)
