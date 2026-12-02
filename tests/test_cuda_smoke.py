@@ -634,6 +634,23 @@ class FlexAttentionTests(unittest.TestCase):
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class QuantizedCudaTests(unittest.TestCase):
+    def test_quantized_experts_generate_on_cuda(self):
+        # Experts quantifiés : le MoE doit quitter le noyau de décodage (poids absents) au lieu d'échouer.
+        from blue.quantize import quantize_model_int4, quantize_model_int8
+        for quantize in (quantize_model_int8, quantize_model_int4):
+            with self.subTest(quantize=quantize.__name__):
+                torch.manual_seed(0)
+                model = Blue(BlueConfig.preset("tiny")).eval()
+                quantize(model, min_numel=256)
+                self.assertNotIsInstance(model.blocks[0].moe.experts[0].up_gate, torch.nn.Linear)
+                model = model.cuda()
+                prompt = torch.randint(4, 200, (2, 5), device="cuda")
+                out = model.generate(prompt, max_new_tokens=10, eos_id=None, temperature=0.0)
+                self.assertEqual(out.shape, (2, 15))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class DecodeGraphTests(unittest.TestCase):
     def test_graphed_generation_matches_eager_generation(self):
         from unittest import mock
