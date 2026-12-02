@@ -45,8 +45,15 @@ class Int8Linear(nn.Module):
         return self.weight_int8.to(dtype) * self.weight_scale.to(dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.dequantized_weight(x.dtype)
         b = None if self.bias is None else self.bias.to(x.dtype)
+        if (x.is_cuda and x.numel() == self.in_features and x.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                and not torch.is_grad_enabled()):
+            # Une seule ligne (décodage d'un prompt) : produit sur poids INT8 sans déquantifier toute la matrice
+            # (768 × 2 304 : 37 contre 89 µs) ; il devient plus lent dès quelques lignes (134 contre 94 µs pour 8).
+            out = torch._weight_int8pack_mm(x.reshape(1, -1), self.weight_int8, self.weight_scale.view(-1).to(x.dtype))
+            out = out.view(*x.shape[:-1], self.out_features)
+            return out if b is None else out + b
+        w = self.dequantized_weight(x.dtype)
         return F.linear(x, w, b)
 
 

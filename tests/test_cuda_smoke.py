@@ -635,6 +635,22 @@ class FlexAttentionTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class QuantizedCudaTests(unittest.TestCase):
+    def test_int8_single_row_product_matches_dequantized_weights(self):
+        from blue.quantize import Int8Linear
+        torch.manual_seed(0)
+        for bias in (False, True):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(bias=bias, dtype=dtype):
+                    layer = Int8Linear.from_linear(torch.nn.Linear(96, 72, bias=bias)).cuda()
+                    x = torch.randn(1, 1, 96, device="cuda", dtype=dtype)
+                    with torch.no_grad():
+                        fused = layer(x)
+                        expected = torch.nn.functional.linear(
+                            x, layer.dequantized_weight(dtype), None if layer.bias is None else layer.bias.to(dtype))
+                    self.assertEqual(fused.shape, (1, 1, 72))
+                    torch.testing.assert_close(fused, expected, rtol=1e-2 if dtype == torch.bfloat16 else 1e-5,
+                                               atol=1e-2 if dtype == torch.bfloat16 else 1e-6)
+
     def test_quantized_and_adapted_models_generate_on_cuda(self):
         # Experts quantifiés ou adaptés (DoRA) : le MoE doit quitter le noyau de décodage (poids absents ou
         # composés) au lieu d'échouer, et la génération en graphes rester celle de l'exécution normale.
