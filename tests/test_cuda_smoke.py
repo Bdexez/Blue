@@ -451,6 +451,48 @@ class TritonDecodeMoETests(unittest.TestCase):
                 torch.testing.assert_close(fused[0], loop[0], **tolerance)
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
+class TritonDecodeAttentionTests(unittest.TestCase):
+    def test_kernel_matches_the_static_attention_core(self):
+        from unittest import mock
+        import blue.modules as modules
+        from blue.attention_triton import decode_attention, triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Fenêtre ou non, clés invalides, positions futures, cache court ou découpé en tranches, FP32 et BF16.
+        for dtype, batch, capacity, window, position in ((torch.float32, 1, 40, 0, 30), (torch.float32, 2, 96, 32, 90),
+                                                         (torch.bfloat16, 3, 700, 0, 650),
+                                                         (torch.float32, 1, 2100, 512, 2000),
+                                                         (torch.float16, 2, 64, 0, 63)):
+            with self.subTest(dtype=dtype, batch=batch, capacity=capacity, window=window):
+                config = replace(BlueConfig.preset("tiny"), sliding_window=window or 32)
+                attention = modules.GroupedQueryAttention(config, window=window).cuda().to(dtype).eval()
+                heads, kv_heads, dim = attention.n_heads, attention.n_kv_heads, attention.head_dim
+                q = torch.randn(batch, heads, 1, dim, device="cuda", dtype=dtype)
+                k = torch.randn(batch, kv_heads, 1, dim, device="cuda", dtype=dtype)
+                v = torch.randn(batch, kv_heads, 1, dim, device="cuda", dtype=dtype)
+                buffers = [torch.randn(batch, kv_heads, capacity, dim, device="cuda", dtype=dtype) * 2 for _ in range(2)]
+                valid_buf = torch.rand(batch, capacity, device="cuda") > 0.2
+                start = torch.tensor([7], device="cuda")
+                positions = torch.tensor([7 + position], device="cuda")
+                valid = torch.ones(batch, 1, dtype=torch.bool, device="cuda")
+                with torch.no_grad():
+                    fused, = attention._decode_attend_static(q, k, v, valid, positions, *[b.clone() for b in buffers],
+                                                             valid_buf.clone(), start)
+                    with mock.patch.object(modules, "decode_attention_ready", return_value=False):
+                        expected, = attention._decode_attend_static(q, k, v, valid, positions,
+                                                                    *[b.clone() for b in buffers], valid_buf.clone(), start)
+                tolerance = dict(rtol=1e-2, atol=1e-2) if dtype != torch.float32 else dict(rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(fused, expected, **tolerance)
+        # Aucune clé visible : sortie nulle plutôt que NaN.
+        q = torch.randn(1, 4, 1, 16, device="cuda")
+        empty = torch.zeros(1, 2, 64, 16, device="cuda")
+        out = decode_attention(q, empty, empty, torch.zeros(1, 64, dtype=torch.bool, device="cuda"),
+                               torch.tensor([0], device="cuda"), torch.tensor([10], device="cuda"), 0)
+        self.assertEqual(out.shape, (1, 1, 64))
+        self.assertTrue(torch.equal(out, torch.zeros_like(out)))
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class GroupedMuonTests(unittest.TestCase):
     def test_grouped_cuda_step_matches_the_parameter_loop(self):
         from unittest import mock
