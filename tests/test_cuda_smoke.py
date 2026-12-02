@@ -635,19 +635,30 @@ class FlexAttentionTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class QuantizedCudaTests(unittest.TestCase):
-    def test_quantized_experts_generate_on_cuda(self):
-        # Experts quantifiés : le MoE doit quitter le noyau de décodage (poids absents) au lieu d'échouer.
+    def test_quantized_and_adapted_models_generate_on_cuda(self):
+        # Experts quantifiés ou adaptés (DoRA) : le MoE doit quitter le noyau de décodage (poids absents ou
+        # composés) au lieu d'échouer, et la génération en graphes rester celle de l'exécution normale.
+        from unittest import mock
+        import blue.decode_graphs as decode_graphs
+        from blue.lora import inject_dora
         from blue.quantize import quantize_model_int4, quantize_model_int8
-        for quantize in (quantize_model_int8, quantize_model_int4):
-            with self.subTest(quantize=quantize.__name__):
+        transforms = {"int8": lambda m: quantize_model_int8(m, min_numel=256),
+                      "int4": lambda m: quantize_model_int4(m, min_numel=256),
+                      "dora": lambda m: inject_dora(m, rank=4)}
+        for name, transform in transforms.items():
+            with self.subTest(variant=name):
                 torch.manual_seed(0)
                 model = Blue(BlueConfig.preset("tiny")).eval()
-                quantize(model, min_numel=256)
+                transform(model)
                 self.assertNotIsInstance(model.blocks[0].moe.experts[0].up_gate, torch.nn.Linear)
                 model = model.cuda()
                 prompt = torch.randint(4, 200, (2, 5), device="cuda")
-                out = model.generate(prompt, max_new_tokens=10, eos_id=None, temperature=0.0)
-                self.assertEqual(out.shape, (2, 15))
+                outputs = []
+                for use in (True, False):
+                    with mock.patch.object(decode_graphs, "USE_DECODE_GRAPHS", use):
+                        outputs.append(model.generate(prompt, max_new_tokens=10, eos_id=None, temperature=0.0))
+                self.assertEqual(outputs[0].shape, (2, 15))
+                self.assertTrue(torch.equal(*outputs))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
