@@ -651,6 +651,28 @@ class QuantizedCudaTests(unittest.TestCase):
                     torch.testing.assert_close(fused, expected, rtol=1e-2 if dtype == torch.bfloat16 else 1e-5,
                                                atol=1e-2 if dtype == torch.bfloat16 else 1e-6)
 
+    def test_int4_triton_product_matches_dequantized_weights(self):
+        from unittest import mock
+        import blue.quant_triton as quant_triton
+        from blue.quantize import Int4Linear
+        if quant_triton.triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        # Dimension d'entrée non multiple du groupe (rembourrage), FP32 et BF16, une à huit lignes, avec biais.
+        layer = Int4Linear.from_linear(torch.nn.Linear(250, 130, bias=True)).cuda()
+        for dtype in (torch.float32, torch.bfloat16):
+            for rows in (1, 3, 8):
+                with self.subTest(dtype=dtype, rows=rows):
+                    x = torch.randn(rows, 1, 250, device="cuda", dtype=dtype)
+                    with torch.no_grad():
+                        fused = layer(x)
+                        with mock.patch.object(quant_triton, "triton_ready", lambda x: False):
+                            expected = layer(x)
+                    self.assertEqual(fused.shape, (rows, 1, 130))
+                    tolerance = 1e-2 if dtype == torch.bfloat16 else 1e-5
+                    torch.testing.assert_close(fused.float(), expected.float(), rtol=tolerance,
+                                               atol=tolerance * expected.float().abs().max().item())
+
     def test_quantized_and_adapted_models_generate_on_cuda(self):
         # Experts quantifiés ou adaptés (DoRA) : le MoE doit quitter le noyau de décodage (poids absents ou
         # composés) au lieu d'échouer, et la génération en graphes rester celle de l'exécution normale.

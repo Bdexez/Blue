@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import quant_triton
+
 # Sous-modules accédant directement à .weight ou liés à l'embedding.
 DIRECT_WEIGHT_LEAF_NAMES = frozenset({
     "lm_head", "router", "depth_router", "ponder_halt", "pre_proj", "post_proj", "res_proj",
@@ -48,9 +50,10 @@ class Int8Linear(nn.Module):
         b = None if self.bias is None else self.bias.to(x.dtype)
         if (x.numel() == self.in_features and not torch.is_grad_enabled()
                 and (x.dtype == torch.float32 or (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)))):
-            # Une seule ligne (décodage d'un prompt) : produit sur poids INT8 sans déquantifier toute la matrice
-            # (GPU, 768 × 2 304 : 37 contre 89 µs ; décodage small 6.46 -> 5.43 ms par token sur GPU, 6.66 -> 6.35
-            # sur CPU) ; il devient plus lent dès quelques lignes (GPU : 134 contre 94 µs pour 8).
+            # Une seule ligne (décodage d'un prompt) : produit natif sur poids INT8 sans déquantifier toute la
+            # matrice (décodage small 6.46 -> 5.43 ms par token sur GPU, 6.66 -> 6.35 sur CPU) ; il devient plus
+            # lent dès quelques lignes (GPU : 134 contre 94 µs pour 8). Un noyau Triton, plus rapide sur le GPU
+            # (19 contre 92 µs pour 8 lignes), coûtait plus à lancer hors CUDA graph (faisceau de 3 : 7.5 -> 8.4).
             out = torch._weight_int8pack_mm(x.reshape(1, -1), self.weight_int8, self.weight_scale.view(-1).to(x.dtype))
             out = out.view(*x.shape[:-1], self.out_features)
             return out if b is None else out + b
@@ -147,6 +150,10 @@ class Int4Linear(nn.Module):
         return scaled[:, :self.in_features]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if quant_triton.triton_ready(x):
+            # Quelques lignes sur GPU (décodage) : octets lus et déquantifiés en registres (768 × 2 304, une ligne :
+            # environ 10 contre 190 µs).
+            return quant_triton.int4_linear(x, self.weight_packed, self.weight_scale, self.bias, self.group_size)
         w = self.dequantized_weight(x.dtype)
         b = None if self.bias is None else self.bias.to(x.dtype)
         return F.linear(x, w, b)
