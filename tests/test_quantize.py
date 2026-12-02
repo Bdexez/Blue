@@ -13,6 +13,22 @@ class Int8QuantizationTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(2)
 
+    def test_int8_single_row_product_matches_dequantized_weights_on_cpu(self):
+        torch.manual_seed(0)
+        for bias in (False, True):
+            with self.subTest(bias=bias):
+                layer = Int8Linear.from_linear(torch.nn.Linear(96, 72, bias=bias))
+                x = torch.randn(1, 1, 96)
+                with torch.no_grad():
+                    fused = layer(x)
+                    expected = torch.nn.functional.linear(x, layer.dequantized_weight(), layer.bias)
+                self.assertEqual(fused.shape, (1, 1, 72))
+                torch.testing.assert_close(fused, expected, rtol=1e-5, atol=1e-6)
+                # Plusieurs lignes ou gradients : chemin déquantifié, inchangé.
+                rows = torch.randn(3, 96, requires_grad=True)
+                self.assertTrue(torch.equal(layer(rows), torch.nn.functional.linear(rows, layer.dequantized_weight(),
+                                                                                    layer.bias)))
+
     def test_int8_quantization_reduces_memory_and_preserves_outputs_on_full_hybrid(self):
         torch.manual_seed(21001)
         config = replace(
