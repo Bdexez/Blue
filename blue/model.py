@@ -1164,17 +1164,19 @@ class Blue(nn.Module):
         steps = c.latent_reasoning_steps if reasoning_steps is None else reasoning_steps
         if (graphs is None or not graphs.static_kv or not isinstance(cache, ModelCache) or token.ndim != 2
                 or token.size(1) != 1
-                or steps != 1 or self.ngram is not None or self.ponder_halt is not None
-                or cache.offset + 1 > c.max_seq_len
+                or len(cache.layers) != steps * len(self.blocks) or self.ngram is not None
+                or self.ponder_halt is not None or cache.offset + 1 > c.max_seq_len
                 or (self.episodic_memory is not None and cache.episodic_memory is None)):
             return None
         probe = self.embedding.weight[:1].expand(token.size(0), 1, -1)
         if not all(block._static_ready(probe) for block in self.blocks):
             return None
         offset = cache.offset
-        prepared = [block._static_prepare(graphs, index, probe, cache.latents, cache.layers[index], offset,
+        # Un emplacement de cache par passage dans chaque bloc (itérations latentes), comme _run_decoder_stack.
+        slots = [(rec * len(self.blocks) + index, block) for rec in range(steps) for index, block in enumerate(self.blocks)]
+        prepared = [block._static_prepare(graphs, slot, probe, cache.latents, cache.layers[slot], offset,
                                           cache.position_shift)
-                    for index, block in enumerate(self.blocks)]
+                    for slot, block in slots]
         states = [state for layer in cache.layers for state in (layer.conv_state, layer.ssm_state, layer.ttt_state)]
         states.append(cache.episodic_memory)  # None sans mémoire épisodique.
         _, ones = graphs.step_tensors(offset, token.size(0), token.device)
@@ -1185,23 +1187,26 @@ class Blue(nn.Module):
         out = graphs.run(key, self._decode_step_compute, (token, *states), tuple(fixed),
                          layer_inputs=tuple(len(layer_fixed) for *_, layer_fixed in prepared))
         logits, next_states, next_memory = out[0], out[1:-1], out[-1]
-        layers = [block._static_cache(buffer, context_kv, next_states[3 * index:3 * index + 3], offset)
-                  for index, (block, (_, buffer, context_kv, _)) in enumerate(zip(self.blocks, prepared))]
+        layers = [block._static_cache(buffer, context_kv, next_states[3 * slot:3 * slot + 3], offset)
+                  for (slot, block), (_, buffer, context_kv, _) in zip(slots, prepared)]
         next_cache = dataclasses.replace(cache, layers=layers, offset=offset + 1, episodic_memory=next_memory)
         return logits, next_cache
 
     def _decode_step_compute(self, token, *tensors, layer_inputs):
         """Calcul d'un pas (``_graphed_decode_step``) : états des blocs, validité du pas (toutes vraies), puis les
         entrées fixes de chaque bloc."""
-        n_states = 3 * len(self.blocks)
+        n_states = 3 * len(layer_inputs)
         states, memory, valid, fixed = tensors[:n_states], tensors[n_states], tensors[n_states + 1], tensors[n_states + 2:]
         x_raw = self.embedding(token)
         initial = self._expand_streams(x_raw)
-        x = self._prepare_reasoning_step(initial, initial, valid, 0)
+        x = initial
         next_states, start = [], 0
-        for index, (block, count) in enumerate(zip(self.blocks, layer_inputs)):
-            x, *block_states, _, _, _, _, _ = block._decode_block_static(x, *states[3 * index:3 * index + 3],
-                                                                         *fixed[start:start + count])
+        for slot, count in enumerate(layer_inputs):
+            rec, index = divmod(slot, len(self.blocks))
+            if index == 0:
+                x = self._prepare_reasoning_step(x, initial, valid, rec)
+            x, *block_states, _, _, _, _, _ = self.blocks[index]._decode_block_static(
+                x, *states[3 * slot:3 * slot + 3], *fixed[start:start + count])
             next_states.extend(block_states)
             start += count
         x = self._collapse_streams(x)
