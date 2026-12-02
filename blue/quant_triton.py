@@ -1,9 +1,9 @@
-"""Produit matrice-vecteur sur poids INT4 symétriques par groupes (format ``Int4Linear``), en Triton (CUDA).
+"""Produits matrice-vecteur sur poids quantifiés (INT8 par canal, INT4 symétrique par groupes), en Triton (CUDA).
 
-Au décodage, ``Int4Linear`` reconstruisait toute la matrice de poids à chaque appel avant le produit : bien
-plus de lectures et d'écritures que le produit lui-même. Ici, chaque programme lit les octets d'un bloc de
-sorties, les déquantifie en registres et accumule en FP32, pour quelques lignes d'entrée (décodage d'un
-prompt, faisceau) : mêmes valeurs que le chemin déquantifié, à l'ordre des sommes près.
+Au décodage, ``Int8Linear`` et ``Int4Linear`` reconstruisaient toute la matrice de poids à chaque appel avant
+le produit : bien plus de lectures et d'écritures que le produit lui-même. Ici, chaque programme lit les poids
+quantifiés d'un bloc de sorties, les déquantifie en registres et accumule en FP32, pour quelques lignes
+d'entrée (décodage d'un prompt, faisceau) : mêmes valeurs que le chemin déquantifié, à l'ordre des sommes près.
 """
 
 import torch
@@ -26,6 +26,22 @@ def triton_ready(x: torch.Tensor) -> bool:
 
 
 if triton is not None:
+
+    @triton.jit
+    def _int8_gemv_kernel(x_ptr, w_ptr, scale_ptr, out_ptr, N, K, BN: tl.constexpr, BK: tl.constexpr):
+        rows = tl.program_id(0) * BN + tl.arange(0, BN)
+        m = tl.program_id(1).to(tl.int64)
+        rmask = rows < N
+        total = tl.zeros((BN,), dtype=tl.float32)
+        for start in range(0, K, BK):
+            cols = start + tl.arange(0, BK)
+            cmask = cols < K
+            x = tl.load(x_ptr + m * K + cols, mask=cmask, other=0.0).to(tl.float32)
+            w = tl.load(w_ptr + rows[:, None].to(tl.int64) * K + cols[None, :], mask=rmask[:, None] & cmask[None, :],
+                        other=0)
+            total += tl.sum(w.to(tl.float32) * x[None, :], axis=1)
+        scale = tl.load(scale_ptr + rows, mask=rmask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + m * N + rows, total * scale, mask=rmask)
 
     @triton.jit
     def _int4_gemv_kernel(x_ptr, w_ptr, scale_ptr, out_ptr, N, K, PACKED, GROUPS, GROUP: tl.constexpr,
@@ -54,6 +70,19 @@ if triton is not None:
 
 def _rows(x):
     return x.reshape(-1, x.size(-1)).contiguous()
+
+
+def int8_linear(x, weight, scale, bias):
+    """``x @ (weight * scale)ᵀ + bias`` pour ``weight`` INT8 [N, K] et ``scale`` [N, 1]."""
+    flat = _rows(x)
+    out = torch.empty(flat.size(0), weight.size(0), device=x.device, dtype=torch.float32)
+    with torch.cuda.device(x.device):
+        _int8_gemv_kernel[(triton.cdiv(weight.size(0), 8), flat.size(0))](
+            flat, weight, scale, out, weight.size(0), weight.size(1), BN=8, BK=256, num_warps=2)
+    out = out.to(x.dtype)
+    if bias is not None:
+        out = out + bias.to(x.dtype)
+    return out.view(*x.shape[:-1], weight.size(0))
 
 
 def int4_linear(x, packed, scale, bias, group_size):

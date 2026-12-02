@@ -683,18 +683,18 @@ class QuantizedCudaTests(unittest.TestCase):
                     torch.testing.assert_close(fused, expected, rtol=1e-2 if dtype == torch.bfloat16 else 1e-5,
                                                atol=1e-2 if dtype == torch.bfloat16 else 1e-6)
 
-    def test_int4_triton_product_matches_dequantized_weights(self):
+    def test_triton_quantized_products_match_dequantized_weights(self):
         from unittest import mock
         import blue.quant_triton as quant_triton
-        from blue.quantize import Int4Linear
+        from blue.quantize import Int4Linear, Int8Linear
         if quant_triton.triton is None:
             self.skipTest("Triton indisponible")
         torch.manual_seed(0)
         # Dimension d'entrée non multiple du groupe (rembourrage), FP32 et BF16, une à huit lignes, avec biais.
-        layer = Int4Linear.from_linear(torch.nn.Linear(250, 130, bias=True)).cuda()
-        for dtype in (torch.float32, torch.bfloat16):
-            for rows in (1, 3, 8):
-                with self.subTest(dtype=dtype, rows=rows):
+        linear = torch.nn.Linear(250, 130, bias=True)
+        for layer in (Int4Linear.from_linear(linear).cuda(), Int8Linear.from_linear(linear).cuda()):
+            for dtype, rows in itertools.product((torch.float32, torch.bfloat16), (1, 3, 8)):
+                with self.subTest(layer=type(layer).__name__, dtype=dtype, rows=rows):
                     x = torch.randn(rows, 1, 250, device="cuda", dtype=dtype)
                     with torch.no_grad():
                         fused = layer(x)

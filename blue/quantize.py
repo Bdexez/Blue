@@ -47,6 +47,11 @@ class Int8Linear(nn.Module):
         return self.weight_int8.to(dtype) * self.weight_scale.to(dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if quant_triton.triton_ready(x) and (x.numel() == self.in_features or torch.cuda.is_current_stream_capturing()):
+            # Une ligne, ou quelques-unes dans un CUDA graph (décodage) : poids INT8 lus et déquantifiés en registres,
+            # sans reconstruire la matrice (768 × 2 304 : une ligne 6 contre 37 µs pour le produit natif, huit 19
+            # contre 92 µs). Hors graphe, pour plusieurs lignes, le lancement Triton coûtait plus que le gain.
+            return quant_triton.int8_linear(x, self.weight_int8, self.weight_scale, self.bias)
         b = None if self.bias is None else self.bias.to(x.dtype)
         if (x.numel() == self.in_features and not torch.is_grad_enabled()
                 and (x.dtype == torch.float32 or (x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)))):
