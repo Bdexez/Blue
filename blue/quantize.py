@@ -159,9 +159,47 @@ class Int4Linear(nn.Module):
             # Quelques lignes sur GPU (décodage) : octets lus et déquantifiés en registres (768 × 2 304, une ligne :
             # environ 10 contre 190 µs).
             return quant_triton.int4_linear(x, self.weight_packed, self.weight_scale, self.bias, self.group_size)
+        packed = self._cpu_packed(x)
+        if packed is not None:
+            # CPU sans gradient : produit natif sur poids 4 bits (768 × 2 304, une ligne : 16 contre 2 400 µs ;
+            # 256 lignes : 1.3 contre 4.4 ms), activations arrondies en BF16 (environ 0.4 % d'erreur relative,
+            # bien moins que la quantification 4 bits elle-même).
+            weight, scales = packed
+            flat = x.reshape(-1, x.size(-1)).to(torch.bfloat16)
+            if self.padded_in != self.in_features:
+                flat = F.pad(flat, (0, self.padded_in - self.in_features))
+            out = torch._weight_int4pack_mm_for_cpu(flat.contiguous(), weight, self.group_size, scales).to(x.dtype)
+            if self.bias is not None:
+                out = out + self.bias.to(x.dtype)
+            return out.view(*x.shape[:-1], self.out_features)
         w = self.dequantized_weight(x.dtype)
         b = None if self.bias is None else self.bias.to(x.dtype)
         return F.linear(x, w, b)
+
+    def _cpu_packed(self, x):
+        """Poids au format du produit INT4 natif sur CPU (calculé une fois, recalculé si les poids changent)."""
+        if (x.device.type != "cpu" or torch.is_grad_enabled() and x.requires_grad
+                or x.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+                or not hasattr(torch, "_weight_int4pack_mm_for_cpu") or self.out_features % 16
+                or self.group_size not in (32, 64, 128, 256) or self.weight_packed.device.type != "cpu"):
+            return None
+        key = (self.weight_packed.data_ptr(), self.weight_packed._version,
+               self.weight_scale.data_ptr(), self.weight_scale._version)
+        cached = getattr(self, "_cpu_pack", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            with torch.no_grad():
+                values = torch.stack(((self.weight_packed & 0x0F).int(), (self.weight_packed >> 4).int()), dim=-1)
+                weight = torch._convert_weight_to_int4pack_for_cpu(values.reshape(self.out_features, self.padded_in), 2)
+                # Format natif : (q - 8) · échelle + zéro, avec q le code 4 bits stocké : zéro nul ici.
+                scale = self.weight_scale.squeeze(-1).float().t()
+                scales = torch.stack((scale, torch.zeros_like(scale)), dim=-1).to(torch.bfloat16).contiguous()
+            packed = (weight, scales)
+        except RuntimeError:
+            packed = None
+        self._cpu_pack = (key, packed)
+        return packed
 
 
 def quantize_model_int4(model: nn.Module, *, min_numel: int = 1024, group_size: int = 32) -> dict:

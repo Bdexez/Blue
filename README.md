@@ -242,7 +242,7 @@ Beam search also runs on batches (one search per row, rows padded with `eos_id`)
   --use-ema --merge-dora --quantize-int4 --output runs/dora/model-int4.pt
 ```
 
-> Exported weights use memory mapping (`mmap`) and `meta` initialization to reduce peak RAM on load. **Per-channel symmetric INT8** quantization (`--quantize-int8`, > 3.5× compression) and **group-wise packed INT4** quantization (`--quantize-int4`, 2 weights/byte, > 6× compression) are built in. On CPU (small preset), INT8 also decodes faster than FP32 (6.4 vs 8.3 ms/token) while INT4 trades speed for size (13.1 ms/token, unpacking cost). On CUDA, Triton kernels read the quantized weights directly (projections and decoding MoE experts), so quantized models decode inside CUDA graphs at FP32 speed (small preset: INT8 1.35, INT4 1.4, FP32 1.4 ms/token).
+> Exported weights use memory mapping (`mmap`) and `meta` initialization to reduce peak RAM on load. **Per-channel symmetric INT8** quantization (`--quantize-int8`, > 3.5× compression) and **group-wise packed INT4** quantization (`--quantize-int4`, 2 weights/byte, > 6× compression) are built in. On CPU (small preset), INT8 also decodes faster than FP32 (6.4 vs 8.3 ms/token) and INT4 is faster still (4.8 ms/token) through PyTorch's native 4-bit CPU product, with activations rounded to BF16. On CUDA, Triton kernels read the quantized weights directly (projections and decoding MoE experts), so quantized models decode inside CUDA graphs at FP32 speed (small preset: INT8 1.35, INT4 1.4, FP32 1.4 ms/token).
 
 ---
 

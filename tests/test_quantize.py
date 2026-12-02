@@ -85,5 +85,32 @@ class Int8QuantizationTests(unittest.TestCase):
         self.assertEqual(gen.shape, (1, 11))
 
 
+
+class Int4CpuProductTests(unittest.TestCase):
+    def test_native_cpu_product_matches_dequantized_weights(self):
+        from blue.quantize import Int4Linear
+        torch.manual_seed(0)
+        # Rembourrage de l'entrée, une ou plusieurs lignes, poids modifiés après un premier appel.
+        layer = Int4Linear.from_linear(torch.nn.Linear(250, 64, bias=True))
+        for shape in ((1, 1, 250), (3, 5, 250), (2, 250)):
+            x = torch.randn(*shape) if len(shape) == 3 else torch.randn(250, 2).t()  # Entrée non contiguë.
+            with torch.no_grad():
+                expected = torch.nn.functional.linear(x, layer.dequantized_weight(), layer.bias)
+                out = layer(x)
+            self.assertEqual(out.shape, expected.shape)
+            if hasattr(torch, "_weight_int4pack_mm_for_cpu"):
+                self.assertIsNotNone(layer._cpu_packed(x))
+            torch.testing.assert_close(out, expected, rtol=0, atol=2e-2 * expected.abs().max().item())
+        with torch.no_grad():
+            layer.weight_scale.mul_(2)
+            x = torch.randn(1, 250)
+            torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, layer.dequantized_weight(), layer.bias),
+                                       rtol=0, atol=2e-2 * 2 * expected.abs().max().item())
+        # Avec gradient : chemin déquantifié.
+        x = torch.randn(2, 250, requires_grad=True)
+        layer(x).sum().backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+
+
 if __name__ == "__main__":
     unittest.main()
