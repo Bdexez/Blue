@@ -40,6 +40,7 @@ class ProfilerTests(unittest.TestCase):
             self.assertIn("runtime", report)
             self.assertGreater(report["runtime"]["forward_ms"], 0.0)
             self.assertGreater(report["runtime"]["backward_ms"], 0.0)
+            self.assertGreater(report["runtime"]["decode_ms_per_token"], 0.0)
             self.assertTrue(report["runtime"]["loss"] > 0.0)
 
 

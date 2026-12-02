@@ -615,7 +615,8 @@ def main(argv=None):
     prof = commands.add_parser("profile", help="Profiler paramètres, empreinte cache KV/SSM/mémoire et latence")
     prof.add_argument("--seq-len", type=int, default=1024)
     prof.add_argument("--batch-size", type=int, default=1)
-    prof.add_argument("--measure", action="store_true", help="Mesurer aussi une passe avant/arrière réelle")
+    prof.add_argument("--measure", action="store_true",
+                      help="Mesurer aussi passes avant/arrière et décodage réels (médianes après échauffement)")
     prof.add_argument("--device", default="cpu")
     prof.add_argument("--output", help="Rapport JSON ; sinon sortie standard")
     card = commands.add_parser("card", help="Générer une fiche technique Markdown de l'architecture sans allouer les poids")

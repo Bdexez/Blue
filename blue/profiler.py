@@ -96,17 +96,51 @@ def profile_architecture(config: BlueConfig, *, seq_len: int = 1024, batch_size:
     }
 
     if measure:
-        model = Blue(config).to(device)
-        batch = synthetic_batch(config, batch_size=batch_size, seed=0, device=device)
+        report["runtime"] = _measure_runtime(config, batch_size, torch.device(device))
+    return report
+
+
+def _measure_runtime(config, batch_size, device, repeats=5, new_tokens=32):
+    """Médianes de passes avant, arrière et de décodage, après un échauffement (compilations, allocations) et
+    en attendant la fin des noyaux sur GPU : un appel unique non synchronisé mesurait surtout l'initialisation."""
+    def synchronize():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    model = Blue(config).to(device)
+    batch = synthetic_batch(config, batch_size=batch_size, seed=0, device=device)
+    forward, backward = [], []
+    for index in range(repeats + 1):
+        model.zero_grad(set_to_none=True)
+        synchronize()
         t0 = time.perf_counter()
         out = model(**batch)
+        synchronize()
         t1 = time.perf_counter()
         out.loss.backward()
+        synchronize()
         t2 = time.perf_counter()
-        report["runtime"] = {
-            "device": str(device),
-            "forward_ms": round((t1 - t0) * 1000.0, 2),
-            "backward_ms": round((t2 - t1) * 1000.0, 2),
-            "loss": round(out.loss.item(), 5),
-        }
-    return report
+        if index:  # Le premier passage sert d'échauffement.
+            forward.append(t1 - t0)
+            backward.append(t2 - t1)
+    runtime = {
+        "device": str(device),
+        "forward_ms": round(sorted(forward)[len(forward) // 2] * 1000.0, 2),
+        "backward_ms": round(sorted(backward)[len(backward) // 2] * 1000.0, 2),
+        "loss": round(out.loss.item(), 5),
+    }
+    if "input_ids" in batch and config.max_seq_len > new_tokens:
+        # Génération d'un prompt (graphes de décodage compris sur GPU) : millisecondes par token produit.
+        model.eval()
+        prompt = batch["input_ids"][:1, :min(32, config.max_seq_len - new_tokens)]
+        context = {name: batch[name][:1] for name in ("images", "series") if batch.get(name) is not None}
+        decode = []
+        for index in range(3):
+            synchronize()
+            start = time.perf_counter()
+            model.generate(prompt, max_new_tokens=new_tokens, temperature=0.8, eos_id=None, **context)
+            synchronize()
+            if index:
+                decode.append(time.perf_counter() - start)
+        runtime["decode_ms_per_token"] = round(sorted(decode)[len(decode) // 2] * 1000.0 / new_tokens, 3)
+    return runtime
