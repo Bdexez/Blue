@@ -128,6 +128,34 @@ class InstructionRoutingTests(unittest.TestCase):
         self.assertEqual(report["image_only"]["pair_both_correct"], 0.0)
         self.assertEqual(report["series_only"]["pair_both_correct"], 0.0)
 
+    def test_demo_script_runs_on_saved_checkpoint(self):
+        from dataclasses import replace
+        import json
+        import subprocess
+        import tempfile
+        from blue.training import save_checkpoint
+
+        cfg = replace(self.config, source_gated_fusion=True)
+        torch.manual_seed(0)
+        model = Blue(cfg).eval()
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "sf.pt"
+            save_checkpoint(ckpt, model, step=1)
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "demo_instruction_routing.py"),
+                 "--checkpoint", str(ckpt), "--num-pairs", "2", "--threads", "1", "--json"],
+                check=True, capture_output=True, text=True,
+            )
+            payload = json.loads(proc.stdout)
+        self.assertEqual(len(payload["pairs"]), 2)
+        for pair in payload["pairs"]:
+            self.assertTrue(pair["identical_signal_tensors"])
+            self.assertEqual(len(pair["queries"]), 2)
+            for query in pair["queries"]:
+                self.assertAlmostEqual(
+                    query["source_weights"]["image"] + query["source_weights"]["series"], 1.0, places=3,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
