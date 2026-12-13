@@ -156,6 +156,44 @@ class InstructionRoutingTests(unittest.TestCase):
                     query["source_weights"]["image"] + query["source_weights"]["series"], 1.0, places=3,
                 )
 
+    def test_three_modality_discordant_benchmark_and_oracles(self):
+        from dataclasses import replace
+        from tools.instruction_routing_3mod import (
+            build_3mod_examples,
+            evaluate_3mod_controls,
+            generate_3mod_splits,
+            score_3mod_predictions,
+        )
+
+        cfg = replace(self.config, audio_enabled=True, source_gated_fusion=True)
+        splits = generate_3mod_splits(cfg, train_triples=24, val_triples=12, test_triples=12, seed=77)
+        for tr in splits["test"]:
+            self.assertEqual(len({tr.image_class, tr.series_class, tr.audio_class}), 3)
+        exs = build_3mod_examples(splits["test"], cfg, prompt_mode="canonical", seed=3)
+        self.assertEqual(len(exs), 36)
+        for i in range(0, len(exs), 3):
+            img_ex, ser_ex, aud_ex = exs[i:i + 3]
+            self.assertTrue(torch.equal(img_ex["images"], ser_ex["images"]))
+            self.assertTrue(torch.equal(img_ex["images"], aud_ex["images"]))
+            self.assertTrue(torch.equal(img_ex["series"], ser_ex["series"]))
+            self.assertTrue(torch.equal(img_ex["series"], aud_ex["series"]))
+            self.assertTrue(torch.equal(img_ex["audio"], ser_ex["audio"]))
+            self.assertTrue(torch.equal(img_ex["audio"], aud_ex["audio"]))
+        # Tout raccourci mono-modalité obtient exactement 0.0 sur triple_all_three_correct.
+        for key in ("image_class", "series_class", "audio_class"):
+            preds = [ex[key] for ex in exs]
+            self.assertEqual(score_3mod_predictions(exs, preds, cfg.num_classes)["triple_all_three_correct"], 0.0)
+        oracle = [int(ex["class_labels"].item()) for ex in exs]
+        self.assertEqual(score_3mod_predictions(exs, oracle, cfg.num_classes)["triple_all_three_correct"], 1.0)
+        # Smoke test complet des 5 contrôles diagnostiques sur Blue.
+        torch.manual_seed(0)
+        model = Blue(cfg).eval()
+        ctrl = evaluate_3mod_controls(model, splits["val"][:4], torch.device("cpu"), seed=5)
+        self.assertEqual(
+            set(ctrl),
+            {"full", "unseen_formulations", "rotated_prompts", "mask_requested_source", "mask_distractor_sources"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
