@@ -556,20 +556,34 @@ class GroupedQueryAttention(nn.Module):
 
     def _plain_decode(self) -> bool:
         """Attention à requêtes groupées compatible avec les caches KV fixes et les graphes de pas entier."""
-        return (self.causal and self.kv_lora_rank == 0 and not self.differential and self.attention_sinks == 0
+        return (self.causal and self.kv_lora_rank == 0 and not self.differential
                 and not self.forgetting and self.nsa is None
-                and not self.value_residual and not self.qk_residual
                 and type(self.rope) is RotaryEmbedding)
 
-    def _decode_project(self, x, positions, *tables):
-        """q, k, v d'un token : projections, normes, RoPE et échelles à la position ``positions`` (tenseur).
+    def _decode_project(self, x, positions, *tables, v0=None, q0=None):
+        """q, k, v d'un token : projections, normes, RoPE, résidus ResFormer et échelles à ``positions`` (tenseur).
 
         Mêmes opérations que ``forward`` ; la rotation est lue dans les tables RoPE (``tables`` : entrées fixes
         des graphes) par un indice tenseur plutôt que par une tranche, pour être rejouée à chaque position.
         """
         b = x.size(0)
-        q = self.q(x).view(b, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        q_proj = self.q(x)
+        v_first = q_first = None
+        if self.qk_residual:
+            if self.layer_index == 0:
+                q_first = q_proj
+            elif q0 is not None and self.q_res_gate is not None:
+                lam_q = torch.sigmoid(self.q_res_gate).to(q_proj.dtype)
+                q_proj = (1.0 - lam_q) * q_proj + lam_q * q0.to(q_proj.dtype)
+        q = q_proj.view(b, 1, self.n_heads, self.head_dim).transpose(1, 2)
         k, v = self.kv(x).view(b, 1, 2, self.n_kv_heads, self.head_dim).unbind(2)
+        k, v = k.transpose(1, 2), v.transpose(1, 2)
+        if self.value_residual:
+            if self.layer_index == 0:
+                v_first = v
+            elif v0 is not None and self.v_res_gate is not None:
+                lam_v = torch.sigmoid(self.v_res_gate).to(v.dtype)
+                v = (1.0 - lam_v) * v + lam_v * v0.to(v.dtype)
         # Positions lues dans les tables par un indice tenseur (une commune [1] ou une par ligne [B]) : mêmes
         # opérations que ``forward`` (produit complexe en FP32, cos/sin en précision réduite).
         q = self.rope(self.q_norm(q), positions=positions)
@@ -584,7 +598,7 @@ class GroupedQueryAttention(nn.Module):
                 alpha = F.softplus(self.pos_temp_alpha.float()) - math.log(2.0)
                 q_scale = (1.0 + alpha * pos_log).clamp(0.25, 4.0)
             q = q * q_scale.to(q.dtype)
-        return q, self.rope(self.k_norm(k.transpose(1, 2)), positions=positions), v.transpose(1, 2)
+        return q, self.rope(self.k_norm(k), positions=positions), v, v_first, q_first
 
     def _decode_attend(self, q, k, v, valid, cache, offset, use_cache, *, project=True):
         """Suite de ``forward`` pour un token sur le chemin rapide : cache, masque de fenêtre, SDPA, sortie
@@ -620,11 +634,16 @@ class GroupedQueryAttention(nn.Module):
         key_buf.index_copy_(2, index, k)
         value_buf.index_copy_(2, index, v)
         valid_buf.index_copy_(1, index, valid)
-        if decode_attention_ready(q, key_buf, value_buf, valid_buf):
-            # Un noyau Triton : masque, écrêtage doux optionnel, softmax en ligne en FP32 et lecture des clés et
-            # valeurs dans leur type, par tranches combinées pour un long cache (« flash-decoding »).
+        if self.sink_k is not None:
+            sink_k = self.k_norm(self.sink_k.to(q.dtype)).contiguous()
+            sink_v = self.sink_v.to(q.dtype).contiguous()
+        else:
+            sink_k = sink_v = None
+        if decode_attention_ready(q, key_buf, value_buf, valid_buf, sink_k=sink_k, sink_v=sink_v):
+            # Un noyau Triton : masque, puits d'attention, écrêtage doux, softmax en ligne en FP32 et lecture
+            # des clés et valeurs dans leur type, par tranches combinées pour un long cache (« flash-decoding »).
             return (decode_attention(q, key_buf, value_buf, valid_buf, start, positions, self.window,
-                                     softcap=self.attn_logit_softcap),)
+                                     softcap=self.attn_logit_softcap, sink_k=sink_k, sink_v=sink_v),)
         key_pos = start + torch.arange(key_buf.size(2), device=q.device)
         visible = key_pos <= positions
         if self.window:
@@ -634,12 +653,19 @@ class GroupedQueryAttention(nn.Module):
         # conçu pour de nombreuses requêtes (44.8 µs pour 319 clés).
         # En FP32, comme les noyaux d'attention en interne, puis au type de q.
         kv_heads = key_buf.size(1)
+        keys_f = key_buf.float()
+        vals_f = value_buf.float()
+        if sink_k is not None:
+            keys_f = torch.cat((sink_k.float().expand(b, -1, -1, -1), keys_f), dim=-2)
+            vals_f = torch.cat((sink_v.float().expand(b, -1, -1, -1), vals_f), dim=-2)
+            sink_mask = torch.ones((b, 1, 1, self.attention_sinks), dtype=torch.bool, device=q.device)
+            mask = torch.cat((sink_mask, mask), dim=-1)
         grouped = q.float().reshape(b, kv_heads, -1, q.size(-1))
-        scores = torch.matmul(grouped, key_buf.float().transpose(-2, -1)) * (q.size(-1) ** -0.5)
+        scores = torch.matmul(grouped, keys_f.transpose(-2, -1)) * (q.size(-1) ** -0.5)
         if self.attn_logit_softcap > 0.0:
             scores = self.attn_logit_softcap * torch.tanh(scores / self.attn_logit_softcap)
         scores = scores.masked_fill(~mask, -torch.inf)
-        y = torch.matmul(torch.softmax(scores, dim=-1), value_buf.float()).to(q.dtype)
+        y = torch.matmul(torch.softmax(scores, dim=-1), vals_f).to(q.dtype)
         return (y.reshape(b, -1, 1, y.size(-1)).transpose(1, 2).reshape(b, 1, -1),)
 
     def _flex_plan(self, x, key_valid, t, seq_k, offset, start_pos):
@@ -1746,10 +1772,12 @@ class DecoderBlock(nn.Module):
                 and (dense is True or inputs_dense is True) and not auxiliary and self._static_ready(x)):
             # Clés invalides du cache (padding à gauche d'un lot) masquées par la validité des tampons KV ;
             # positions RoPE décalées ligne par ligne dans le graphe.
-            return self._decode_static(graphs, graph_slot, x, valid, context, cache, offset, position_shift)
+            return self._decode_static(graphs, graph_slot, x, valid, context, cache, offset, position_shift,
+                                       v0=v0, q0=q0)
         if (graphs is not None and cache is not None and x.size(1) == 1 and dense is True and position_shift is None
                 and self.hc_attn is None and x.dtype in _DECODE_DTYPES and not torch.is_autocast_enabled(x.device.type)
-                and self.attn._plain_decode()):
+                and self.attn._plain_decode() and self.attn.attention_sinks == 0
+                and not self.attn.value_residual and not self.attn.qk_residual):
             # Décodage : norme d'entrée, projections et RoPE rejouées en graphe ; cache et SDPA, de taille
             # variable, exécutés normalement.
             rope = self.attn.rope
@@ -1837,18 +1865,19 @@ class DecoderBlock(nn.Module):
         return LayerCache(k, v, key_valid, conv_state, offset + 1 - k.size(-2), *context_kv,
                           ssm_state=ssm_state, ttt_state=ttt_state)
 
-    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset, position_shift=None):
+    def _decode_static(self, graphs, graph_slot, x, valid, context, cache, offset, position_shift=None, *,
+                       v0=None, q0=None):
         """Un token sur caches KV de capacité fixe : tout le bloc (norme, q/k/v, attention, mélange, attention
         croisée, experts) rejoué en un seul graphe."""
         index, buffer, context_kv, fixed = self._static_prepare(graphs, graph_slot, x, context, cache, offset,
                                                                 position_shift)
         out = graphs.run((id(self), graph_slot, "block", index), self._decode_block_static,
-                         (x, cache.conv_state, cache.ssm_state, cache.ttt_state), fixed, keep=(1, 2, 3))
-        x, conv_state, ssm_state, ttt_state, balance, z_loss, usage, depth_loss, entropy = out
+                         (x, cache.conv_state, cache.ssm_state, cache.ttt_state, v0, q0), fixed, keep=(1, 2, 3))
+        x, conv_state, ssm_state, ttt_state, v_first, q_first, balance, z_loss, usage, depth_loss, entropy = out
         next_cache = self._static_cache(buffer, context_kv, (conv_state, ssm_state, ttt_state), offset)
-        return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss, None, None, entropy)
+        return DecoderBlockOutput(x, balance, z_loss, usage, next_cache, depth_loss, v_first, q_first, entropy)
 
-    def _decode_block_static(self, x, conv_prev, ssm_prev, ttt_prev, cos_table, sin_table, rotation, key_buf,
+    def _decode_block_static(self, x, conv_prev, ssm_prev, ttt_prev, v0, q0, cos_table, sin_table, rotation, key_buf,
                              value_buf, valid_buf, start, positions, valid, context, context_k, context_v, shift):
         # Positions RoPE comptées depuis le premier token valide de chaque ligne (padding à gauche).
         rope_positions = positions if shift is None else (positions - shift).clamp_min(0)
@@ -1856,15 +1885,16 @@ class DecoderBlock(nn.Module):
         if self.hc_attn is not None:
             # Hyper-connexions : routage des flux, entrée combinée et normalisée, puis q, k, v.
             h, h_post, h_res = self._streams_input(x)
-            q, k, v = self.attn._decode_project(h, rope_positions, *tables)
+            q, k, v, v_first, q_first = self.attn._decode_project(h, rope_positions, *tables, v0=v0, q0=q0)
         else:
-            h, q, k, v = self._decode_attention_inputs(x, rope_positions, *tables)
+            h = self.norm1(x)
+            q, k, v, v_first, q_first = self.attn._decode_project(h, rope_positions, *tables, v0=v0, q0=q0)
             h_post = h_res = None
         attention, = self.attn._decode_attend_static(q, k, v, valid, positions, key_buf, value_buf, valid_buf, start)
         x, conv_state, ssm_state, ttt_state = self._mix(x, h, attention, valid, conv_prev, ssm_prev, ttt_prev, h_post,
                                                         h_res, dense=True, project_attention=True)
         x, *losses = self._cross_and_experts(x, h, valid, context, (context_k, context_v), True, False)
-        return (x, conv_state, ssm_state, ttt_state, *losses)
+        return (x, conv_state, ssm_state, ttt_state, v_first, q_first, *losses)
 
     def _streams_input(self, x):
         """Hyper-connexions : poids de routage des flux, entrée combinée et normalisée de l'attention."""
@@ -1902,7 +1932,8 @@ class DecoderBlock(nn.Module):
     def _decode_attention_inputs(self, x, positions, *tables):
         """Norme d'entrée puis q, k, v d'un token (chemin rapide de l'attention)."""
         h = self.norm1(x)
-        return (h, *self.attn._decode_project(h, positions, *tables))
+        q, k, v, _, _ = self.attn._decode_project(h, positions, *tables)
+        return (h, q, k, v)
 
     def _cross_and_experts_flat(self, x, h, valid, context, *context_kv):
         """Décodage capturé : entrées fixes à plat (contexte, puis clés et valeurs projetées du contexte)."""

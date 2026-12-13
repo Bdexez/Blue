@@ -1009,6 +1009,10 @@ class DecodeGraphTests(unittest.TestCase):
         config = replace(
             BlueConfig.preset("tiny"),
             sliding_window=16,
+            attention_sinks=4,
+            value_residual=True,
+            qk_residual=True,
+            latent_reasoning_steps=2,
             attn_logit_softcap=30.0,
             qk_norm_temperature=True,
             dynamic_attn_scale=True,
@@ -1025,6 +1029,12 @@ class DecodeGraphTests(unittest.TestCase):
                 block.attn.pos_temp_alpha.normal_(std=0.3)
                 block.attn.head_mix.weight.normal_(std=0.1)
                 block.attn.head_gate_proj.weight.normal_(std=0.1)
+                block.attn.sink_k.normal_(std=0.3)
+                block.attn.sink_v.normal_(std=0.3)
+                if block.attn.v_res_gate is not None:
+                    block.attn.v_res_gate.normal_(std=0.5)
+                if block.attn.q_res_gate is not None:
+                    block.attn.q_res_gate.normal_(std=0.5)
         batch = synthetic_batch(config, batch_size=2, device="cuda")
         ids = torch.randint(4, 200, (2, 12), device="cuda")
         mask = torch.ones_like(ids, dtype=torch.bool)
@@ -1039,6 +1049,161 @@ class DecodeGraphTests(unittest.TestCase):
                 beam_eager = model.generate(ids[:1], max_new_tokens=20, beam_width=3, eos_id=None, **ctx_single)
         self.assertTrue(torch.equal(greedy_graph, greedy_eager))
         self.assertTrue(torch.equal(beam_graph, beam_eager))
+
+    def test_triton_decode_attention_matches_pytorch_with_sinks_and_softcap(self):
+        from blue.attention_triton import decode_attention, triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        for num_sinks, softcap, window, dtype in (
+            (1, 0.0, 0, torch.float32),
+            (4, 30.0, 16, torch.float32),
+            (20, 50.0, 32, torch.bfloat16),
+        ):
+            with self.subTest(num_sinks=num_sinks, softcap=softcap, window=window, dtype=dtype):
+                torch.manual_seed(7)
+                b, h, kv, cap, d = 2, 8, 2, 128, 32
+                q = torch.randn(b, h, 1, d, device="cuda", dtype=dtype)
+                key_buf = torch.randn(b, kv, cap, d, device="cuda", dtype=dtype)
+                val_buf = torch.randn(b, kv, cap, d, device="cuda", dtype=dtype)
+                valid_buf = torch.ones(b, cap, device="cuda", dtype=torch.bool)
+                valid_buf[1, :5] = False
+                sink_k = torch.randn(1, kv, num_sinks, d, device="cuda", dtype=dtype)
+                sink_v = torch.randn(1, kv, num_sinks, d, device="cuda", dtype=dtype)
+                start = torch.tensor([10], device="cuda", dtype=torch.long)
+                pos = torch.tensor([100], device="cuda", dtype=torch.long)
+                tri = decode_attention(
+                    q, key_buf, val_buf, valid_buf, start, pos, window,
+                    softcap=softcap, sink_k=sink_k, sink_v=sink_v,
+                )
+                key_pos = start + torch.arange(cap, device="cuda")
+                visible = key_pos <= pos
+                if window:
+                    visible = visible & (key_pos > pos - window)
+                mask = valid_buf[:, None, None, :] & visible[None, None, None, :]
+                mask = torch.cat((torch.ones((b, 1, 1, num_sinks), dtype=torch.bool, device="cuda"), mask), dim=-1)
+                kf = torch.cat((sink_k.float().expand(b, -1, -1, -1), key_buf.float()), dim=-2)
+                vf = torch.cat((sink_v.float().expand(b, -1, -1, -1), val_buf.float()), dim=-2)
+                scores = torch.matmul(q.float().reshape(b, kv, -1, d), kf.transpose(-2, -1)) * (d ** -0.5)
+                if softcap > 0.0:
+                    scores = softcap * torch.tanh(scores / softcap)
+                scores = scores.masked_fill(~mask, -torch.inf)
+                ref = torch.matmul(torch.softmax(scores, dim=-1), vf).to(dtype).reshape(b, h, 1, d).transpose(1, 2).reshape(b, 1, -1)
+                tol = dict(rtol=2e-2, atol=2e-2) if dtype == torch.bfloat16 else dict(rtol=1e-4, atol=1e-5)
+                torch.testing.assert_close(tri, ref, **tol)
+
+
+class StaticDecodeSinksAndResFormerCpuTests(unittest.TestCase):
+    def test_static_decode_path_matches_eager_on_cpu(self):
+        torch.manual_seed(0)
+        cfg = replace(
+            BlueConfig.preset("tiny"),
+            sliding_window=8,
+            attention_sinks=4,
+            value_residual=True,
+            qk_residual=True,
+            attn_logit_softcap=30.0,
+            qk_norm_temperature=True,
+            dynamic_attn_scale=True,
+        )
+        model = Blue(cfg).eval()
+        self.assertTrue(all(block.attn._plain_decode() for block in model.blocks))
+        with torch.no_grad():
+            for block in model.blocks:
+                block.attn.sink_k.normal_(std=0.3)
+                block.attn.sink_v.normal_(std=0.3)
+                if block.attn.v_res_gate is not None:
+                    block.attn.v_res_gate.normal_(std=0.5)
+                if block.attn.q_res_gate is not None:
+                    block.attn.q_res_gate.normal_(std=0.5)
+        b, prompt_len = 2, 6
+        ids = torch.randint(4, 128, (b, prompt_len + 1))
+        mask = torch.ones_like(ids, dtype=torch.bool)
+        mask[1, :2] = False
+        with torch.no_grad():
+            # Passe de référence incrémentale via forward standard.
+            p = model(ids[:, :-1], attention_mask=mask[:, :-1], use_cache=True)
+            eager_next = model(ids[:, -1:], cache=p.cache, use_cache=True)
+            # Vérification couche par couche du chemin statique (_decode_project + _decode_attend_static).
+            x_cur = model.embedding(ids[:, -1:])
+            valid_one = torch.ones(b, 1, dtype=torch.bool)
+            offset = prompt_len
+            positions = torch.tensor([offset], dtype=torch.long)
+            shift = p.cache.position_shift
+            v0 = q0 = None
+            for idx, block in enumerate(model.blocks):
+                lc = p.cache.layers[idx]
+                cap = lc.key.size(2) + 4
+                key_buf = torch.zeros(b, lc.key.size(1), cap, lc.key.size(3))
+                val_buf = torch.zeros_like(key_buf)
+                val_mask = torch.zeros(b, cap, dtype=torch.bool)
+                key_buf[:, :, :lc.key.size(2)] = lc.key
+                val_buf[:, :, :lc.value.size(2)] = lc.value
+                val_mask[:, :lc.valid.size(1)] = lc.valid
+                start = torch.tensor([lc.start_pos], dtype=torch.long)
+                block.attn.rope._phase_tables(0, offset + 1, x_cur.device, x_cur.dtype)
+                x_cur, *_, v_first, q_first, _, _, _, _, _ = block._decode_block_static(
+                    x_cur, lc.conv_state, lc.ssm_state, lc.ttt_state, v0, q0,
+                    *block.attn.rope._tables[2:], key_buf, val_buf, val_mask, start, positions, valid_one,
+                    p.cache.latents, lc.context_key, lc.context_value, shift,
+                )
+                if idx == 0:
+                    v0, q0 = v_first, q_first
+            static_logits = model._lm_logits(model.norm(x_cur))
+        torch.testing.assert_close(static_logits, eager_next.logits, rtol=1e-4, atol=1e-4)
+
+    def test_decode_step_compute_with_reasoning_steps_sinks_and_resformer_on_cpu(self):
+        torch.manual_seed(3)
+        cfg = replace(
+            BlueConfig.preset("tiny"),
+            sliding_window=8,
+            attention_sinks=4,
+            value_residual=True,
+            qk_residual=True,
+            latent_reasoning_steps=2,
+            attn_logit_softcap=30.0,
+        )
+        model = Blue(cfg).eval()
+        with torch.no_grad():
+            for block in model.blocks:
+                block.attn.sink_k.normal_(std=0.25)
+                block.attn.sink_v.normal_(std=0.25)
+                if block.attn.v_res_gate is not None:
+                    block.attn.v_res_gate.normal_(std=0.4)
+                if block.attn.q_res_gate is not None:
+                    block.attn.q_res_gate.normal_(std=0.4)
+        b, prompt_len = 2, 7
+        ids = torch.randint(4, 128, (b, prompt_len + 1))
+        mask = torch.ones_like(ids, dtype=torch.bool)
+        mask[1, :2] = False
+        with torch.no_grad():
+            p = model(ids[:, :-1], attention_mask=mask[:, :-1], use_cache=True)
+            eager_next = model(ids[:, -1:], cache=p.cache, use_cache=True)
+            offset = prompt_len
+            positions = torch.tensor([offset], dtype=torch.long)
+            ones = torch.ones(b, 1, dtype=torch.bool)
+            states = [s for lc in p.cache.layers for s in (lc.conv_state, lc.ssm_state, lc.ttt_state)]
+            states += [p.cache.episodic_memory, p.cache.ngram_tail, p.cache.ngram_tail_valid]
+            fixed = [ones]
+            layer_inputs = []
+            for slot, lc in enumerate(p.cache.layers):
+                block = model.blocks[slot % len(model.blocks)]
+                cap = lc.key.size(2) + 4
+                kb = torch.zeros(b, lc.key.size(1), cap, lc.key.size(3))
+                vb = torch.zeros_like(kb)
+                mb = torch.zeros(b, cap, dtype=torch.bool)
+                kb[:, :, :lc.key.size(2)] = lc.key
+                vb[:, :, :lc.value.size(2)] = lc.value
+                mb[:, :lc.valid.size(1)] = lc.valid
+                start = torch.tensor([lc.start_pos], dtype=torch.long)
+                block.attn.rope._phase_tables(0, offset + 1, kb.device, kb.dtype)
+                lf = (
+                    *block.attn.rope._tables[2:], kb, vb, mb, start, positions, ones,
+                    p.cache.latents, lc.context_key, lc.context_value, p.cache.position_shift,
+                )
+                fixed.extend(lf)
+                layer_inputs.append(len(lf))
+            out = model._decode_step_compute(ids[:, -1:], *states, *fixed, layer_inputs=tuple(layer_inputs))
+        torch.testing.assert_close(out[0], eager_next.logits, rtol=1e-4, atol=1e-4)
 
 
 

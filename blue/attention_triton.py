@@ -25,20 +25,28 @@ PROGRAMS_PER_SM = 8
 _SM_COUNT = {}
 
 
-def triton_ready(q, key_buf, value_buf, valid_buf) -> bool:
-    return (triton_device(q) and q.dtype in (torch.float32, torch.bfloat16, torch.float16)
+def triton_ready(q, key_buf, value_buf, valid_buf, sink_k=None, sink_v=None) -> bool:
+    if not (triton_device(q) and q.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and key_buf.dtype == value_buf.dtype == q.dtype and q.size(-1) <= 256 and q.size(-2) == 1
             and q.stride(-1) == key_buf.stride(-1) == value_buf.stride(-1) == valid_buf.stride(-1) == 1
-            and not (torch.is_grad_enabled() and q.requires_grad))
+            and not (torch.is_grad_enabled() and q.requires_grad)):
+        return False
+    if sink_k is not None:
+        return (sink_v is not None and sink_k.dtype == sink_v.dtype == q.dtype
+                and sink_k.stride(-1) == sink_v.stride(-1) == 1)
+    return True
 
 
 if triton is not None:
 
     @triton.jit
-    def _decode_attention_kernel(q_ptr, k_ptr, v_ptr, valid_ptr, start_ptr, pos_ptr, acc_ptr, stat_ptr,
+    def _decode_attention_kernel(q_ptr, k_ptr, v_ptr, valid_ptr, start_ptr, pos_ptr,
+                                 sink_k_ptr, sink_v_ptr, acc_ptr, stat_ptr,
                                  H, GROUP, C, D, CHUNK, scale,
                                  sq_b, sq_h, sk_b, sk_h, sk_c, sv_b, sv_h, sv_c, sm_b,
+                                 ssk_h, ssk_c, ssv_h, ssv_c,
                                  WINDOW: tl.constexpr, SOFTCAP: tl.constexpr,
+                                 NUM_SINKS: tl.constexpr, BLOCK_SINK: tl.constexpr,
                                  BLOCK_C: tl.constexpr, BLOCK_D: tl.constexpr):
         bh = tl.program_id(0)
         split = tl.program_id(1)
@@ -56,6 +64,27 @@ if triton is not None:
         m = tl.full((), -1.0e30, tl.float32)
         total = tl.zeros((), tl.float32)
         acc = tl.zeros((BLOCK_D,), tl.float32)
+        if NUM_SINKS > 0:
+            if split == 0:
+                sk_base = sink_k_ptr + kv * ssk_h
+                sv_base = sink_v_ptr + kv * ssv_h
+                for s0 in range(0, NUM_SINKS, BLOCK_SINK):
+                    s = s0 + tl.arange(0, BLOCK_SINK)
+                    smask = s < NUM_SINKS
+                    sblock = smask[:, None] & dmask[None, :]
+                    sk = tl.load(sk_base + s[:, None] * ssk_c + d[None, :], mask=sblock, other=0.0).to(tl.float32)
+                    s_scores = tl.sum(sk * q[None, :], axis=1)
+                    if SOFTCAP > 0.0:
+                        z = s_scores / SOFTCAP
+                        s_scores = SOFTCAP * (2.0 * tl.sigmoid(2.0 * z) - 1.0)
+                    s_scores = tl.where(smask, s_scores, -1.0e30)
+                    m_new = tl.maximum(m, tl.max(s_scores, axis=0))
+                    alpha = tl.exp(m - m_new)
+                    p = tl.where(smask, tl.exp(s_scores - m_new), 0.0)
+                    sv = tl.load(sv_base + s[:, None] * ssv_c + d[None, :], mask=sblock, other=0.0).to(tl.float32)
+                    total = total * alpha + tl.sum(p, axis=0)
+                    acc = acc * alpha + tl.sum(p[:, None] * sv, axis=0)
+                    m = m_new
         lo = split * CHUNK
         hi = tl.minimum(lo + CHUNK, C)
         for c0 in range(lo, hi, BLOCK_C):
@@ -113,10 +142,12 @@ def _splits(device, rows, capacity):
     return max(1, min(blocks, triton.cdiv(PROGRAMS_PER_SM * sm, rows)))
 
 
-def decode_attention(q, key_buf, value_buf, valid_buf, start, positions, window, softcap=0.0):
+def decode_attention(q, key_buf, value_buf, valid_buf, start, positions, window, softcap=0.0,
+                     sink_k=None, sink_v=None):
     """Attention de ``q`` [B, H, 1, D] sur les ``C`` entrées de ``key_buf``/``value_buf`` [B, KV, C, D] : clé ``c``
     à la position ``start + c``, visible si valide (``valid_buf`` [B, C]), non postérieure à ``positions`` (une
-    position commune [1]) et dans la fenêtre, avec écrêtage doux optionnel ``softcap``. Renvoie [B, 1, H·D]."""
+    position commune [1]) et dans la fenêtre, avec écrêtage doux optionnel ``softcap`` et ``sink_k``/``sink_v``
+    [1, KV, S, D] toujours visibles. Renvoie [B, 1, H·D]."""
     b, heads, _, dim = q.shape
     kv_heads, capacity = key_buf.size(1), key_buf.size(2)
     rows = b * heads
@@ -127,13 +158,24 @@ def decode_attention(q, key_buf, value_buf, valid_buf, start, positions, window,
     stats = torch.empty(rows * splits, 2, device=q.device, dtype=torch.float32)
     out = torch.empty(b, heads, dim, device=q.device, dtype=torch.float32)
     block_d = triton.next_power_of_2(dim)
+    num_sinks = 0 if sink_k is None else int(sink_k.size(2))
+    block_sink = 1 if num_sinks == 0 else max(16, min(32, triton.next_power_of_2(num_sinks)))
+    sk_arg = key_buf if num_sinks == 0 else sink_k
+    sv_arg = value_buf if num_sinks == 0 else sink_v
+    ssk_h = 0 if num_sinks == 0 else sink_k.stride(1)
+    ssk_c = 0 if num_sinks == 0 else sink_k.stride(2)
+    ssv_h = 0 if num_sinks == 0 else sink_v.stride(1)
+    ssv_c = 0 if num_sinks == 0 else sink_v.stride(2)
     with torch.cuda.device(q.device):
         _decode_attention_kernel[(rows, splits)](
-            q, key_buf, value_buf, valid_buf, start, positions, acc, stats,
+            q, key_buf, value_buf, valid_buf, start, positions, sk_arg, sv_arg, acc, stats,
             heads, heads // kv_heads, capacity, dim, chunk, dim ** -0.5,
             q.stride(0), q.stride(1), key_buf.stride(0), key_buf.stride(1), key_buf.stride(2),
             value_buf.stride(0), value_buf.stride(1), value_buf.stride(2), valid_buf.stride(0),
-            WINDOW=int(window or 0), SOFTCAP=float(softcap), BLOCK_C=BLOCK_C, BLOCK_D=block_d, num_warps=2)
+            ssk_h, ssk_c, ssv_h, ssv_c,
+            WINDOW=int(window or 0), SOFTCAP=float(softcap),
+            NUM_SINKS=num_sinks, BLOCK_SINK=block_sink,
+            BLOCK_C=BLOCK_C, BLOCK_D=block_d, num_warps=2)
         _combine_kernel[(rows,)](acc, stats, out, dim, SPLITS=splits, BLOCK_S=triton.next_power_of_2(splits),
                                  BLOCK_D=block_d, num_warps=1)
     return out.to(q.dtype).view(b, 1, heads * dim)

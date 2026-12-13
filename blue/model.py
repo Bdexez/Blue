@@ -1267,12 +1267,16 @@ class Blue(nn.Module):
         initial = self._expand_streams(x_raw)
         x = initial
         next_states, start = [], 0
+        v0 = q0 = None
         for slot, count in enumerate(layer_inputs):
             rec, index = divmod(slot, len(self.blocks))
             if index == 0:
                 x = self._prepare_reasoning_step(x, initial, valid, rec)
-            x, *block_states, _, _, _, _, _ = self.blocks[index]._decode_block_static(
-                x, *states[3 * slot:3 * slot + 3], *fixed[start:start + count])
+                v0 = q0 = None
+            x, *block_states, v_first, q_first, _, _, _, _, _ = self.blocks[index]._decode_block_static(
+                x, *states[3 * slot:3 * slot + 3], v0, q0, *fixed[start:start + count])
+            if index == 0:
+                v0, q0 = v_first, q_first
             next_states.extend(block_states)
             start += count
         x = self._collapse_streams(x)
