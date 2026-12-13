@@ -492,6 +492,35 @@ class TritonDecodeAttentionTests(unittest.TestCase):
         self.assertEqual(out.shape, (1, 1, 64))
         self.assertTrue(torch.equal(out, torch.zeros_like(out)))
 
+    def test_kernel_matches_static_attention_with_softcap(self):
+        from unittest import mock
+        import blue.modules as modules
+        from blue.attention_triton import triton
+        if triton is None:
+            self.skipTest("Triton indisponible")
+        torch.manual_seed(0)
+        for dtype, cap, window in ((torch.float32, 30.0, 16), (torch.bfloat16, 50.0, 0), (torch.float16, 15.0, 32)):
+            with self.subTest(dtype=dtype, cap=cap, window=window):
+                config = replace(BlueConfig.preset("tiny"), attn_logit_softcap=cap, sliding_window=window or 32)
+                attention = modules.GroupedQueryAttention(config, window=window).cuda().to(dtype).eval()
+                heads, kv_heads, dim = attention.n_heads, attention.n_kv_heads, attention.head_dim
+                q = torch.randn(2, heads, 1, dim, device="cuda", dtype=dtype)
+                k = torch.randn(2, kv_heads, 1, dim, device="cuda", dtype=dtype)
+                v = torch.randn(2, kv_heads, 1, dim, device="cuda", dtype=dtype)
+                buffers = [torch.randn(2, kv_heads, 96, dim, device="cuda", dtype=dtype) * 2 for _ in range(2)]
+                valid_buf = torch.rand(2, 96, device="cuda") > 0.2
+                start = torch.tensor([5], device="cuda")
+                positions = torch.tensor([65], device="cuda")
+                valid = torch.ones(2, 1, dtype=torch.bool, device="cuda")
+                with torch.no_grad():
+                    fused, = attention._decode_attend_static(q, k, v, valid, positions, *[b.clone() for b in buffers],
+                                                             valid_buf.clone(), start)
+                    with mock.patch.object(modules, "decode_attention_ready", return_value=False):
+                        expected, = attention._decode_attend_static(q, k, v, valid, positions,
+                                                                    *[b.clone() for b in buffers], valid_buf.clone(), start)
+                tolerance = dict(rtol=1e-2, atol=1e-2) if dtype != torch.float32 else dict(rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(fused, expected, **tolerance)
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA indisponible")
 class GroupedMuonTests(unittest.TestCase):
     def test_grouped_cuda_step_matches_the_parameter_loop(self):
@@ -972,6 +1001,44 @@ class DecodeGraphTests(unittest.TestCase):
         self.assertEqual(graphs.run(("segment",), segment, (x,), ())[0].tolist(), [2.0, 2.0, 2.0])
         self.assertEqual(graphs.run(("segment",), segment, (x + 1,), ())[0].tolist(), [4.0, 4.0, 4.0])
         self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_graphed_decoding_matches_eager_with_extended_attention_options(self):
+        from unittest import mock
+        import blue.decode_graphs as decode_graphs
+        torch.manual_seed(0)
+        config = replace(
+            BlueConfig.preset("tiny"),
+            sliding_window=16,
+            attn_logit_softcap=30.0,
+            qk_norm_temperature=True,
+            dynamic_attn_scale=True,
+            gated_value_attention=True,
+            talking_heads=True,
+            head_confidence_gate=True,
+            source_gated_fusion=True,
+        )
+        model = Blue(config).cuda().eval()
+        self.assertTrue(all(block.attn._plain_decode() for block in model.blocks))
+        with torch.no_grad():
+            for block in model.blocks:
+                block.attn.qk_log_scale.normal_(std=0.3)
+                block.attn.pos_temp_alpha.normal_(std=0.3)
+                block.attn.head_mix.weight.normal_(std=0.1)
+                block.attn.head_gate_proj.weight.normal_(std=0.1)
+        batch = synthetic_batch(config, batch_size=2, device="cuda")
+        ids = torch.randint(4, 200, (2, 12), device="cuda")
+        mask = torch.ones_like(ids, dtype=torch.bool)
+        mask[1, :3] = False
+        ctx_batch = dict(images=batch["images"], series=batch["series"], attention_mask=mask)
+        ctx_single = dict(images=batch["images"][:1], series=batch["series"][:1])
+        with torch.inference_mode():
+            greedy_graph = model.generate(ids, max_new_tokens=32, temperature=0.0, eos_id=None, **ctx_batch)
+            beam_graph = model.generate(ids[:1], max_new_tokens=20, beam_width=3, eos_id=None, **ctx_single)
+            with mock.patch.object(decode_graphs, "USE_DECODE_GRAPHS", False):
+                greedy_eager = model.generate(ids, max_new_tokens=32, temperature=0.0, eos_id=None, **ctx_batch)
+                beam_eager = model.generate(ids[:1], max_new_tokens=20, beam_width=3, eos_id=None, **ctx_single)
+        self.assertTrue(torch.equal(greedy_graph, greedy_eager))
+        self.assertTrue(torch.equal(beam_graph, beam_eager))
 
 
 

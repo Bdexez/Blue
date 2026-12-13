@@ -38,7 +38,8 @@ if triton is not None:
     def _decode_attention_kernel(q_ptr, k_ptr, v_ptr, valid_ptr, start_ptr, pos_ptr, acc_ptr, stat_ptr,
                                  H, GROUP, C, D, CHUNK, scale,
                                  sq_b, sq_h, sk_b, sk_h, sk_c, sv_b, sv_h, sv_c, sm_b,
-                                 WINDOW: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_D: tl.constexpr):
+                                 WINDOW: tl.constexpr, SOFTCAP: tl.constexpr,
+                                 BLOCK_C: tl.constexpr, BLOCK_D: tl.constexpr):
         bh = tl.program_id(0)
         split = tl.program_id(1)
         splits = tl.num_programs(1)
@@ -67,7 +68,11 @@ if triton is not None:
                 visible &= key_pos > position - WINDOW
             block = cmask[:, None] & dmask[None, :]
             keys = tl.load(k_base + c[:, None] * sk_c + d[None, :], mask=block, other=0.0).to(tl.float32)
-            scores = tl.where(visible, tl.sum(keys * q[None, :], axis=1), -1.0e30)
+            scores = tl.sum(keys * q[None, :], axis=1)
+            if SOFTCAP > 0.0:
+                z = scores / SOFTCAP
+                scores = SOFTCAP * (2.0 * tl.sigmoid(2.0 * z) - 1.0)
+            scores = tl.where(visible, scores, -1.0e30)
             m_new = tl.maximum(m, tl.max(scores, axis=0))
             alpha = tl.exp(m - m_new)
             p = tl.where(visible, tl.exp(scores - m_new), 0.0)
@@ -108,10 +113,10 @@ def _splits(device, rows, capacity):
     return max(1, min(blocks, triton.cdiv(PROGRAMS_PER_SM * sm, rows)))
 
 
-def decode_attention(q, key_buf, value_buf, valid_buf, start, positions, window):
+def decode_attention(q, key_buf, value_buf, valid_buf, start, positions, window, softcap=0.0):
     """Attention de ``q`` [B, H, 1, D] sur les ``C`` entrées de ``key_buf``/``value_buf`` [B, KV, C, D] : clé ``c``
     à la position ``start + c``, visible si valide (``valid_buf`` [B, C]), non postérieure à ``positions`` (une
-    position commune [1]) et dans la fenêtre. Renvoie [B, 1, H·D]."""
+    position commune [1]) et dans la fenêtre, avec écrêtage doux optionnel ``softcap``. Renvoie [B, 1, H·D]."""
     b, heads, _, dim = q.shape
     kv_heads, capacity = key_buf.size(1), key_buf.size(2)
     rows = b * heads
@@ -128,7 +133,7 @@ def decode_attention(q, key_buf, value_buf, valid_buf, start, positions, window)
             heads, heads // kv_heads, capacity, dim, chunk, dim ** -0.5,
             q.stride(0), q.stride(1), key_buf.stride(0), key_buf.stride(1), key_buf.stride(2),
             value_buf.stride(0), value_buf.stride(1), value_buf.stride(2), valid_buf.stride(0),
-            WINDOW=int(window or 0), BLOCK_C=BLOCK_C, BLOCK_D=block_d, num_warps=2)
+            WINDOW=int(window or 0), SOFTCAP=float(softcap), BLOCK_C=BLOCK_C, BLOCK_D=block_d, num_warps=2)
         _combine_kernel[(rows,)](acc, stats, out, dim, SPLITS=splits, BLOCK_S=triton.next_power_of_2(splits),
                                  BLOCK_D=block_d, num_warps=1)
     return out.to(q.dtype).view(b, 1, heads * dim)

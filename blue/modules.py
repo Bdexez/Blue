@@ -555,15 +555,14 @@ class GroupedQueryAttention(nn.Module):
             self.nsa.reset_nsa_parameters()
 
     def _plain_decode(self) -> bool:
-        """Attention à requêtes groupées sans option qui modifie le décodage d'un token (chemin rapide)."""
+        """Attention à requêtes groupées compatible avec les caches KV fixes et les graphes de pas entier."""
         return (self.causal and self.kv_lora_rank == 0 and not self.differential and self.attention_sinks == 0
-                and not self.forgetting and self.nsa is None and self.head_gate_proj is None and self.head_mix is None
-                and self.v_out_down is None and self.qk_log_scale is None and self.pos_temp_alpha is None
-                and not self.value_residual and not self.qk_residual and self.attn_logit_softcap == 0.0
+                and not self.forgetting and self.nsa is None
+                and not self.value_residual and not self.qk_residual
                 and type(self.rope) is RotaryEmbedding)
 
     def _decode_project(self, x, positions, *tables):
-        """q, k, v d'un token : projections, normes et RoPE à la position ``positions`` (tenseur).
+        """q, k, v d'un token : projections, normes, RoPE et échelles à la position ``positions`` (tenseur).
 
         Mêmes opérations que ``forward`` ; la rotation est lue dans les tables RoPE (``tables`` : entrées fixes
         des graphes) par un indice tenseur plutôt que par une tranche, pour être rejouée à chaque position.
@@ -573,8 +572,19 @@ class GroupedQueryAttention(nn.Module):
         k, v = self.kv(x).view(b, 1, 2, self.n_kv_heads, self.head_dim).unbind(2)
         # Positions lues dans les tables par un indice tenseur (une commune [1] ou une par ligne [B]) : mêmes
         # opérations que ``forward`` (produit complexe en FP32, cos/sin en précision réduite).
-        return (self.rope(self.q_norm(q), positions=positions), self.rope(self.k_norm(k.transpose(1, 2)), positions=positions),
-                v.transpose(1, 2))
+        q = self.rope(self.q_norm(q), positions=positions)
+        if self.qk_log_scale is not None:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                qk_mult = torch.exp(self.qk_log_scale.float().clamp(-2.0, 2.5))
+            q = q * qk_mult.to(q.dtype)
+        if self.pos_temp_alpha is not None:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                pos = positions.to(torch.float32).view(-1, 1, 1, 1)
+                pos_log = torch.log1p(pos / self.pos_temp_base)
+                alpha = F.softplus(self.pos_temp_alpha.float()) - math.log(2.0)
+                q_scale = (1.0 + alpha * pos_log).clamp(0.25, 4.0)
+            q = q * q_scale.to(q.dtype)
+        return q, self.rope(self.k_norm(k.transpose(1, 2)), positions=positions), v.transpose(1, 2)
 
     def _decode_attend(self, q, k, v, valid, cache, offset, use_cache, *, project=True):
         """Suite de ``forward`` pour un token sur le chemin rapide : cache, masque de fenêtre, SDPA, sortie
@@ -592,7 +602,7 @@ class GroupedQueryAttention(nn.Module):
             allowed = (key_pos[None, :] <= query_pos[:, None]) & (key_pos[None, :] > query_pos[:, None] - self.window)
             mask = allowed[None, None, :, :] & key_valid[:, None, None, :]
         y = _sdpa(q, cache_k, cache_v, attn_mask=mask, is_causal=False, dropout_p=0.0,
-                  enable_gqa=self.n_heads != self.n_kv_heads)
+                  enable_gqa=self.n_heads != self.n_kv_heads, softcap=self.attn_logit_softcap)
         y = y.transpose(1, 2).contiguous().view(b, 1, -1)
         if use_cache and self.window and seq_k > self.window - 1:
             begin = seq_k - (self.window - 1)
@@ -611,9 +621,10 @@ class GroupedQueryAttention(nn.Module):
         value_buf.index_copy_(2, index, v)
         valid_buf.index_copy_(1, index, valid)
         if decode_attention_ready(q, key_buf, value_buf, valid_buf):
-            # Un noyau Triton : masque, softmax en ligne en FP32 et lecture des clés et valeurs dans leur type, par
-            # tranches combinées pour un long cache (small, 96 clés : 4 contre 16 µs ; BF16, 4 096 : 16 contre 128).
-            return (decode_attention(q, key_buf, value_buf, valid_buf, start, positions, self.window),)
+            # Un noyau Triton : masque, écrêtage doux optionnel, softmax en ligne en FP32 et lecture des clés et
+            # valeurs dans leur type, par tranches combinées pour un long cache (« flash-decoding »).
+            return (decode_attention(q, key_buf, value_buf, valid_buf, start, positions, self.window,
+                                     softcap=self.attn_logit_softcap),)
         key_pos = start + torch.arange(key_buf.size(2), device=q.device)
         visible = key_pos <= positions
         if self.window:
@@ -625,6 +636,8 @@ class GroupedQueryAttention(nn.Module):
         kv_heads = key_buf.size(1)
         grouped = q.float().reshape(b, kv_heads, -1, q.size(-1))
         scores = torch.matmul(grouped, key_buf.float().transpose(-2, -1)) * (q.size(-1) ** -0.5)
+        if self.attn_logit_softcap > 0.0:
+            scores = self.attn_logit_softcap * torch.tanh(scores / self.attn_logit_softcap)
         scores = scores.masked_fill(~mask, -torch.inf)
         y = torch.matmul(torch.softmax(scores, dim=-1), value_buf.float()).to(q.dtype)
         return (y.reshape(b, -1, 1, y.size(-1)).transpose(1, 2).reshape(b, 1, -1),)
@@ -813,6 +826,16 @@ class GroupedQueryAttention(nn.Module):
             gate = torch.sigmoid(self.v_out_up(F.silu(self.v_out_down(x))))
             y = y * gate.to(y.dtype)
         return (self.out(y) * valid.unsqueeze(-1),)
+
+    def _finish_flat(self, y, x, valid):
+        """Comme ``_finish``, depuis ``y`` déjà aplati [B, 1, H·D] (chemin rapide du décodage)."""
+        if self.head_gate_proj is not None or self.head_mix is not None:
+            b, t, _ = x.shape
+            return self._finish(y.view(b, t, self.n_heads, self.head_dim).transpose(1, 2), x, valid)[0]
+        if self.v_out_down is not None:
+            gate = torch.sigmoid(self.v_out_up(F.silu(self.v_out_down(x))))
+            y = y * gate.to(y.dtype)
+        return self.out(y) * valid.unsqueeze(-1)
 
     def _forward(self, x, valid, *, offset=0, cache=None, use_cache=False, v0=None, q0=None, dense=None,
                  position_shift=None, graph_slot=None):
@@ -1853,7 +1876,7 @@ class DecoderBlock(nn.Module):
         """Convolution, branches récurrentes et résidu de la première moitié du bloc (``project_attention`` :
         ``attention`` est encore la sortie des têtes, avant la projection de sortie)."""
         if project_attention:
-            attention = self.attn.out(attention) * valid.unsqueeze(-1)
+            attention = self.attn._finish_flat(attention, h, valid)
         local, conv_state = self.conv(h, valid, conv_prev)
         if self.mixer_router is not None:
             m_attn, m_conv, m_ssm, m_ttt = (2.0 * torch.sigmoid(self.mixer_router(h))).to(attention.dtype).chunk(4, dim=-1)
