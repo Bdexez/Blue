@@ -1946,10 +1946,10 @@ class SourceGatedFusion(nn.Module):
 
     Chaque source non textuelle présente est résumée par la concaténation de sa moyenne
     et de son maximum masqués (invariants au padding, aux permutations de graphe et à SE(3)).
-    Pour chaque tâche (classification, prévision), la représentation issue du décodeur
-    calcule une porte sigmoïde indépendante par source présente (0 pour les sources absentes),
-    ce qui permet de sélectionner 0, 1 ou plusieurs sources sans interférence entre sources,
-    et ajoute une contribution résiduelle strictement neutre à l'initialisation.
+    La représentation issue du décodeur calcule une porte sigmoïde indépendante par source
+    présente (0 pour les sources absentes), ce qui permet de sélectionner 0, 1 ou plusieurs
+    sources sans interférence entre sources, et ajoute une contribution résiduelle
+    strictement neutre à l'initialisation (projection de sortie initialisée à zéro).
     """
 
     NUM_SOURCES = 7
@@ -1968,24 +1968,19 @@ class SourceGatedFusion(nn.Module):
         self.source_key_embed = nn.Parameter(torch.empty(self.NUM_SOURCES, d))
         self.source_val_embed = nn.Parameter(torch.empty(self.NUM_SOURCES, d))
         self.source_key_norm = RMSNorm(d, config.norm_eps)
-        self.task_query_bias = nn.Parameter(torch.zeros(2, d))
-        # Projections résiduelles par tâche, initialisées à zéro (contribution strictement neutre).
-        self.cls_out = nn.Linear(d, d, bias=False)
-        self.fc_out = nn.Linear(d, d, bias=False)
+        # Projection résiduelle initialisée à zéro (contribution strictement neutre).
+        self.out_proj = nn.Linear(d, d, bias=False)
         self.reset_source_fusion_parameters()
 
     def reset_source_fusion_parameters(self):
         with torch.no_grad():
             nn.init.normal_(self.source_key_embed, std=0.02)
             nn.init.normal_(self.source_val_embed, std=0.02)
-            self.task_query_bias.zero_()
-            self.cls_out.weight.zero_()
-            self.fc_out.weight.zero_()
+            self.out_proj.weight.zero_()
 
     def forward(
         self,
-        class_query: torch.Tensor,
-        forecast_query: torch.Tensor,
+        query: torch.Tensor,
         source_pooled: torch.Tensor,
         source_present: torch.Tensor,
         *,
@@ -1993,9 +1988,7 @@ class SourceGatedFusion(nn.Module):
     ):
         _, n_src, _ = source_pooled.shape
         d = self.d_model
-        task_in = torch.stack((class_query, forecast_query), dim=1)
-        normed_q = self.query_norm(task_in)
-        q = self.query_proj(normed_q) + self.task_query_bias.to(task_in.dtype).unsqueeze(0)
+        q = self.query_proj(self.query_norm(query)).unsqueeze(1)  # [B, 1, D]
 
         present_f = source_present.to(source_pooled.dtype).unsqueeze(-1)
         h_src = F.silu(
@@ -2007,14 +2000,13 @@ class SourceGatedFusion(nn.Module):
         keys = self.key_proj(normed_src) + id_keys.unsqueeze(0)  # [B, 7, D]
 
         with torch.autocast(device_type=q.device.type, enabled=False):
-            scores = torch.matmul(q.float(), keys.float().transpose(-2, -1)) * (d ** -0.5)
-            weights = torch.sigmoid(scores) * source_present.float().unsqueeze(1)  # [B, 2, 7]
-        routed = torch.matmul(weights.to(normed_src.dtype), normed_src)  # [B, 2, D]
-        cls_delta = self.cls_out(routed[:, 0])
-        fc_delta = self.fc_out(routed[:, 1])
+            scores = torch.matmul(q.float(), keys.float().transpose(-2, -1)).squeeze(1) * (d ** -0.5)
+            weights = torch.sigmoid(scores) * source_present.float()  # [B, 7]
+        routed = torch.matmul(weights.unsqueeze(1).to(normed_src.dtype), normed_src).squeeze(1)  # [B, D]
+        delta = self.out_proj(routed)
         if return_weights:
-            return cls_delta, fc_delta, weights
-        return cls_delta, fc_delta
+            return delta, weights
+        return delta
 
 
 class QuantileForecastHead(nn.Module):

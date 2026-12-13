@@ -958,11 +958,9 @@ class Blue(nn.Module):
         else:
             cls_memory = fc_memory = memory_pooled
         if self.source_fusion is not None:
-            cls_src, fc_src = self.source_fusion(
-                class_pooled, forecast_pooled, source_pooled, source_present,
+            cls_memory = cls_memory + self.source_fusion(
+                class_pooled, source_pooled, source_present,
             )
-            cls_memory = cls_memory + cls_src
-            fc_memory = fc_memory + fc_src
         class_pooled = self.fusion(torch.cat((class_pooled, cls_memory), -1))
         forecast_pooled = self.fusion(torch.cat((forecast_pooled, fc_memory), -1))
         class_logits = self.classifier(class_pooled)

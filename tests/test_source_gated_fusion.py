@@ -49,8 +49,7 @@ class SourceGatedFusionTests(unittest.TestCase):
         model = Blue(self.sf_config).eval()
         # Activer non-trivialement cls_out et fc_out pour tester le chemin complet sous cache.
         with torch.no_grad():
-            model.source_fusion.cls_out.weight.normal_(std=0.05)
-            model.source_fusion.fc_out.weight.normal_(std=0.05)
+            model.source_fusion.out_proj.weight.normal_(std=0.05)
         batch = synthetic_batch(self.sf_config, batch_size=2, seed=13)
         ids = batch["input_ids"][:, :10]
         split = 5
@@ -73,8 +72,7 @@ class SourceGatedFusionTests(unittest.TestCase):
         torch.manual_seed(19)
         model = Blue(self.sf_config)
         with torch.no_grad():
-            model.source_fusion.cls_out.weight.normal_(std=0.05)
-            model.source_fusion.fc_out.weight.normal_(std=0.05)
+            model.source_fusion.out_proj.weight.normal_(std=0.05)
         batch = synthetic_batch(self.sf_config, batch_size=3, seed=21)
         # Vérifier toutes les combinaisons avec modalités absentes (texte seul, image seule, série seule, sans texte).
         combos = (
@@ -103,11 +101,10 @@ class SourceGatedFusionTests(unittest.TestCase):
             sp = torch.randn(2, 7, 2 * self.sf_config.d_model)
             present = torch.tensor([[True, False, False, False, False, False, False],
                                     [False, False, False, False, False, False, False]])
-            cls_d, fc_d, w = model.source_fusion(q, q, sp, present, return_weights=True)
-            self.assertTrue((w[:, :, ~present[0]][0] == 0.0).all())
+            cls_d, w = model.source_fusion(q, sp, present, return_weights=True)
+            self.assertTrue((w[0, ~present[0]] == 0.0).all())
             self.assertTrue((w[1] == 0.0).all())
             self.assertTrue((cls_d[1] == 0.0).all())
-            self.assertTrue((fc_d[1] == 0.0).all())
 
     def test_gradient_flow_reaches_all_source_fusion_parameters(self):
         torch.manual_seed(23)
@@ -144,8 +141,7 @@ class SourceGatedFusionTests(unittest.TestCase):
             torch.manual_seed(31)
             model = Blue(self.sf_config)
             with torch.no_grad():
-                model.source_fusion.cls_out.weight.normal_(std=0.05)
-                model.source_fusion.fc_out.weight.normal_(std=0.05)
+                model.source_fusion.out_proj.weight.normal_(std=0.05)
             model.eval()
             ckpt = tmp_dir / "sf.pt"
             save_checkpoint(ckpt, model, step=5)
