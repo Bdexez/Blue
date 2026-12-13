@@ -1965,14 +1965,13 @@ class DecoderBlock(nn.Module):
 
 
 class SourceGatedFusion(nn.Module):
-    """Pondération apprise par porte sigmoïde indépendante sur chaque source, conditionnée par la consigne.
+    """Pondération apprise par softmax sur les sources présentes, conditionnée par la consigne.
 
     Chaque source non textuelle présente est résumée par la concaténation de sa moyenne
     et de son maximum masqués (invariants au padding, aux permutations de graphe et à SE(3)).
-    La représentation issue du décodeur calcule une porte sigmoïde indépendante par source
-    présente (0 pour les sources absentes), ce qui permet de sélectionner 0, 1 ou plusieurs
-    sources sans interférence entre sources, et ajoute une contribution résiduelle
-    strictement neutre à l'initialisation (projection de sortie initialisée à zéro).
+    La représentation issue du décodeur (normalisée par QK-Norm, avec écrêtage doux ±8)
+    calcule un softmax sur les seules sources non textuelles présentes (poids nuls lorsqu'aucune
+    n'est fournie) et ajoute une contribution résiduelle strictement neutre à l'initialisation.
     """
 
     NUM_SOURCES = 7
@@ -1987,6 +1986,8 @@ class SourceGatedFusion(nn.Module):
         self.val_norm = RMSNorm(d, config.norm_eps)
         self.query_proj = nn.Linear(d, d, bias=False)
         self.key_proj = nn.Linear(d, d, bias=False)
+        self.q_norm = RMSNorm(d, config.norm_eps)
+        self.k_norm = RMSNorm(d, config.norm_eps)
         # Identité apprise de chacune des 7 sources non textuelles.
         self.source_key_embed = nn.Parameter(torch.empty(self.NUM_SOURCES, d))
         self.source_val_embed = nn.Parameter(torch.empty(self.NUM_SOURCES, d))
@@ -2011,7 +2012,7 @@ class SourceGatedFusion(nn.Module):
     ):
         _, n_src, _ = source_pooled.shape
         d = self.d_model
-        q = self.query_proj(self.query_norm(query)).unsqueeze(1)  # [B, 1, D]
+        q = self.q_norm(self.query_proj(self.query_norm(query))).unsqueeze(1)  # [B, 1, D]
 
         present_f = source_present.to(source_pooled.dtype).unsqueeze(-1)
         h_src = F.silu(
@@ -2020,11 +2021,16 @@ class SourceGatedFusion(nn.Module):
         ) * present_f
         normed_src = self.val_norm(h_src) * present_f
         id_keys = self.source_key_norm(self.source_key_embed[:n_src]).to(normed_src.dtype)
-        keys = self.key_proj(normed_src) + id_keys.unsqueeze(0)  # [B, 7, D]
+        keys = self.k_norm(self.key_proj(normed_src) + id_keys.unsqueeze(0))  # [B, 7, D]
 
         with torch.autocast(device_type=q.device.type, enabled=False):
             scores = torch.matmul(q.float(), keys.float().transpose(-2, -1)).squeeze(1) * (d ** -0.5)
-            weights = torch.sigmoid(scores) * source_present.float()  # [B, 7]
+            # Écrêtage doux (±8) + softmax sur les seules sources présentes : impossible de fermer toutes les portes.
+            scores = 8.0 * torch.tanh(scores / 8.0)
+            any_present = source_present.any(dim=-1, keepdim=True)
+            safe_mask = torch.where(any_present, source_present, torch.ones_like(source_present))
+            scores = scores.masked_fill(~safe_mask, -float("inf"))
+            weights = torch.softmax(scores, dim=-1) * any_present.float()  # [B, 7]
         routed = torch.matmul(weights.unsqueeze(1).to(normed_src.dtype), normed_src).squeeze(1)  # [B, D]
         delta = self.out_proj(routed)
         if return_weights:
