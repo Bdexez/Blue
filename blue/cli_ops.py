@@ -146,6 +146,7 @@ def inspect_config(config):
             "checkpoint_every": config.checkpoint_every,
             "evidential_classification": config.evidential_classification,
             "head_cross_pool": config.head_cross_pool,
+            "source_gated_fusion": config.source_gated_fusion,
             "chained_future_heads": config.chained_future_heads,
             "embedding_output_skip": config.embedding_output_skip,
             "label_smoothing": config.label_smoothing,

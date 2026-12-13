@@ -133,6 +133,7 @@ class BlueConfig:
     num_classes: int = 6
     evidential_classification: bool = False
     head_cross_pool: bool = False
+    source_gated_fusion: bool = False
     forecast_horizon: int = 12
     forecast_context: int = 32
     forecast_adapter_context: int = 0

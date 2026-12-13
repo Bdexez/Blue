@@ -26,7 +26,7 @@ from .memory import EpisodicMemoryBank
 from .forecast_adapter import ForecastAdapter, ForecastAdapterContext
 from .modules import (
     CrossAttention, DecoderBlock, LayerCache, LatentResampler, QuantileForecastHead,
-    RMSNorm, TemporalEncoder, VisionEncoder,
+    RMSNorm, SourceGatedFusion, TemporalEncoder, VisionEncoder,
 )
 from .ngram import ByteNGramEmbedding
 from .pointcloud import PointCloudEncoder
@@ -50,6 +50,9 @@ class ModelCache:
     dense: bool | None = None
     # Padding à gauche de chaque ligne, retiré des positions absolues (None : aucun).
     position_shift: torch.Tensor | None = None
+    # Résumés par source non textuelle (activé uniquement avec source_gated_fusion).
+    source_pooled: torch.Tensor | None = None
+    source_present: torch.Tensor | None = None
 
 
 # Tokens que ``generate`` vient d'échantillonner (toujours dans le vocabulaire) : ``_validate`` ne les relit pas,
@@ -114,6 +117,10 @@ class EncodedInput(NamedTuple):
 
 def _masked_mean(tokens: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     return (tokens * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+
+
+def _masked_max(tokens: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+    return tokens.masked_fill(~valid.unsqueeze(-1), -float("inf")).amax(dim=1)
 
 
 def masked_cross_entropy(logits, labels, label_smoothing: float = 0.0):
@@ -245,6 +252,7 @@ class Blue(nn.Module):
             self.head_pool_gate = nn.Parameter(torch.full((2, 1, d), 0.1))
         else:
             self.head_pool_norm = self.head_pool_attn = self.head_pool_gate = None
+        self.source_fusion = SourceGatedFusion(config) if config.source_gated_fusion else None
         self.classifier = nn.Linear(d, config.num_classes)
         self.forecaster = QuantileForecastHead(config)
         self.flow_head = ConditionalFlowHead(config) if config.flow_matching_dim > 0 else None
@@ -333,6 +341,8 @@ class Blue(nn.Module):
             nn.init.zeros_(self.task_log_vars)
         if self.head_pool_gate is not None:
             nn.init.constant_(self.head_pool_gate, 0.1)
+        if self.source_fusion is not None:
+            self.source_fusion.reset_source_fusion_parameters()
         if self.mtp_chain_gates is not None:
             nn.init.zeros_(self.mtp_chain_gates)
         if self.embed_skip_gate is not None:
@@ -536,6 +546,13 @@ class Blue(nn.Module):
             if (c.ngram_vocab_size > 0 and (cache.ngram_tail is None or cache.ngram_tail.shape != (batch, 3)
                                             or cache.ngram_tail_valid is None or cache.ngram_tail_valid.shape != (batch, 3))):
                 raise ValueError("État N-grammes incompatible dans le cache")
+            if self.source_fusion is not None and (
+                cache.source_pooled is None
+                or cache.source_pooled.shape != (batch, SourceGatedFusion.NUM_SOURCES, 2 * c.d_model)
+                or cache.source_present is None
+                or cache.source_present.shape != (batch, SourceGatedFusion.NUM_SOURCES)
+            ):
+                raise ValueError("Résumés par source incompatibles dans le cache")
             if cache.offset < 1 or any(
                 layer.start_pos < 0 or layer.start_pos + layer.key.size(-2) != cache.offset
                 or (layer.key.shape != layer.value.shape if not c.kv_lora_rank
@@ -647,6 +664,24 @@ class Blue(nn.Module):
             tokens, valid = self.video(video, mask)
             encoded.append(EncodedInput("video", 7, tokens, valid, _masked_mean(tokens, valid)))
         return encoded, temporal
+
+    _SOURCE_SLOTS = {
+        "image": 0, "series": 1, "audio": 2, "graph": 3, "pointcloud": 4, "tabular": 5, "video": 6,
+    }
+
+    def _pack_source_summaries(
+        self, encoded: list[EncodedInput], batch: int, device: torch.device, dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        by_slot = {
+            self._SOURCE_SLOTS[item.name]: torch.cat((item.pooled, _masked_max(item.tokens, item.valid)), dim=-1)
+            for item in encoded
+        }
+        zeros = torch.zeros((batch, 2 * self.config.d_model), device=device, dtype=dtype)
+        slots = [by_slot[idx].to(dtype) if idx in by_slot else zeros for idx in range(SourceGatedFusion.NUM_SOURCES)]
+        source_pooled = torch.stack(slots, dim=1)
+        present_flags = [idx in by_slot for idx in range(SourceGatedFusion.NUM_SOURCES)]
+        source_present = torch.tensor(present_flags, device=device, dtype=torch.bool).unsqueeze(0).expand(batch, -1).clone()
+        return source_pooled, source_present
 
     def _modality_embedding(self, name: str) -> torch.Tensor:
         return {"image": self.modality[0], "series": self.modality[1], "audio": self.audio_modality,
@@ -863,6 +898,7 @@ class Blue(nn.Module):
         contexts, masks, align_vectors = [], [], []
         mean = scale = baseline = None
         adapter_context = None
+        source_pooled = source_present = None
         if cache is None:
             encoded, temporal = self._encode_inputs(
                 images=images, series=series, audio=audio, graph_nodes=graph_nodes, graph_edges=graph_edges,
@@ -878,10 +914,16 @@ class Blue(nn.Module):
                 if self.forecast_adapter is not None:
                     adapter_context = self.forecast_adapter.prepare(series, temporal_valid, mean, scale)
             latents = self.resampler(contexts, masks, batch)
+            if self.source_fusion is not None:
+                source_pooled, source_present = self._pack_source_summaries(
+                    encoded, batch, latents.device, latents.dtype,
+                )
         else:
             latents, mean, scale = cache.latents, cache.series_mean, cache.series_scale
             baseline = cache.forecast_baseline
             adapter_context = cache.forecast_adapter_context
+            if self.source_fusion is not None:
+                source_pooled, source_present = cache.source_pooled, cache.source_present
 
         next_ngram_tail = next_ngram_valid = None
         if input_ids is None:
@@ -915,6 +957,12 @@ class Blue(nn.Module):
             fc_memory = memory_pooled + g_fc.to(memory_pooled.dtype) * attended[:, 1]
         else:
             cls_memory = fc_memory = memory_pooled
+        if self.source_fusion is not None:
+            cls_src, fc_src = self.source_fusion(
+                class_pooled, forecast_pooled, source_pooled, source_present,
+            )
+            cls_memory = cls_memory + cls_src
+            fc_memory = fc_memory + fc_src
         class_pooled = self.fusion(torch.cat((class_pooled, cls_memory), -1))
         forecast_pooled = self.fusion(torch.cat((forecast_pooled, fc_memory), -1))
         class_logits = self.classifier(class_pooled)
@@ -1086,7 +1134,8 @@ class Blue(nn.Module):
         next_cache = (ModelCache(next_layers, latents, offset + hidden.size(1), mean, scale, baseline,
                                  adapter_context, episodic_memory=next_memory,
                                  ngram_tail=next_ngram_tail, ngram_tail_valid=next_ngram_valid, dense=dense,
-                                 position_shift=position_shift)
+                                 position_shift=position_shift,
+                                 source_pooled=source_pooled, source_present=source_present)
                       if use_cache else None)
         return BlueOutput(logits, class_logits, forecast, total if supervised else None,
                           losses, torch.stack(usage), next_cache, auxiliary_text_losses, valid.sum(),

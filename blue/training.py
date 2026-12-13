@@ -189,6 +189,21 @@ def load_checkpoint(path, device="cpu", *, mmap=True, overrides=None):
                 if not same_length_branch or key in missing_keys:
                     relative = key.removeprefix("forecast_adapter.")
                     state[key] = torch.zeros(expected[relative].shape, dtype=state["embedding.weight"].dtype, device="cpu")
+    if config.source_gated_fusion and not original_config.source_gated_fusion:
+        if any(key.startswith("source_fusion.") for key in state):
+            raise ValueError("La fusion pondérée par source contredit la configuration du checkpoint")
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            from .modules import SourceGatedFusion
+            fresh = SourceGatedFusion(config)
+            fresh.apply(Blue._initialize)
+            fresh.reset_source_fusion_parameters()
+        dtype = state["embedding.weight"].dtype
+        for rel_key, tensor in fresh.state_dict().items():
+            state[f"source_fusion.{rel_key}"] = tensor.to(dtype=dtype, device="cpu")
+    elif original_config.source_gated_fusion and not config.source_gated_fusion:
+        for key in [k for k in state if k.startswith("source_fusion.")]:
+            state.pop(key)
     trainer_meta = payload.get("trainer") or {}
     dora_meta = trainer_meta.get("dora")
     int8_meta = trainer_meta.get("quantized_int8")
