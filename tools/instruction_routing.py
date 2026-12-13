@@ -113,7 +113,7 @@ def _make_series(
     gen: torch.Generator,
     *,
     series_len: int | None = None,
-    noise_std: float = 0.025,
+    noise_std: float = 0.03,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     length = min(config.max_series_len, 32) if series_len is None else min(config.max_series_len, series_len)
     total_len = length + config.forecast_horizon
@@ -121,8 +121,10 @@ def _make_series(
     phase = torch.rand((1, config.series_features), generator=gen) * 2.0 * math.pi
     amplitude = 0.8 + 0.4 * torch.rand((1, config.series_features), generator=gen)
     offset = (torch.rand((1, config.series_features), generator=gen) - 0.5) * 0.6
-    frequency = 0.08 + float(cls) * 0.025
-    slope = (float(cls) - config.num_classes / 2.0) * 0.015
+    # Fréquences distinctes sous la limite de Nyquist (0.14 à ~0.79 rad/pas sur 6 classes),
+    # combinées à une légère pente et des paramètres aléatoires indépendants de la consigne.
+    frequency = 0.14 + float(cls) * 0.13
+    slope = (float(cls) - (config.num_classes - 1) / 2.0) * 0.025
     sequence = amplitude * torch.sin(times * frequency + phase) + times * slope + offset
     sequence = sequence + torch.randn(sequence.shape, generator=gen) * noise_std
     return sequence[:length].float(), sequence[length:].float()
