@@ -97,14 +97,50 @@ class SourceGatedFusionTests(unittest.TestCase):
         # Vérifier que les sources absentes reçoivent exactement un poids de routage nul.
         model.eval()
         with torch.no_grad():
-            q = torch.randn(2, self.sf_config.d_model)
+            h = torch.randn(2, 6, self.sf_config.d_model)
+            v = torch.ones(2, 6, dtype=torch.bool)
             sp = torch.randn(2, 7, 2 * self.sf_config.d_model)
             present = torch.tensor([[True, False, False, False, False, False, False],
                                     [False, False, False, False, False, False, False]])
-            cls_d, w = model.source_fusion(q, sp, present, return_weights=True)
+            cls_d, _, w = model.source_fusion(h, v, sp, present, return_weights=True)
             self.assertTrue((w[0, ~present[0]] == 0.0).all())
             self.assertTrue((w[1] == 0.0).all())
             self.assertTrue((cls_d[1] == 0.0).all())
+
+    def test_streaming_lse_routing_exact_chunk_and_padding_invariance(self):
+        torch.manual_seed(29)
+        model = Blue(self.sf_config).eval()
+        with torch.no_grad():
+            model.source_fusion.out_proj.weight.normal_(std=0.05)
+        hidden = torch.randn(3, 12, self.sf_config.d_model)
+        valid = torch.tensor([
+            [True] * 8 + [False] * 4,
+            [False] * 3 + [True] * 6 + [False] * 3,
+            [False] * 12,  # Ligne entièrement paddée : aucune valeur NaN ni infinie.
+        ])
+        sp = torch.randn(3, 7, 2 * self.sf_config.d_model)
+        present = torch.tensor([
+            [True, True, False, False, False, False, False],
+            [True, True, True, False, False, False, False],
+            [True, True, False, False, False, False, False],
+        ])
+        with torch.no_grad():
+            full_d, _, full_w = model.source_fusion(hidden, valid, sp, present, return_weights=True)
+            _, st1 = model.source_fusion(hidden[:, :4], valid[:, :4], sp, present)
+            _, st2 = model.source_fusion(hidden[:, 4:9], valid[:, 4:9], sp, present, st1)
+            stream_d, _, stream_w = model.source_fusion(
+                hidden[:, 9:], valid[:, 9:], sp, present, st2, return_weights=True,
+            )
+            # Invariance au bruit placé sur les positions paddées.
+            noisy = hidden.clone()
+            noisy[~valid] = 1e3
+            noisy_d, _, noisy_w = model.source_fusion(noisy, valid, sp, present, return_weights=True)
+        self.assertTrue(torch.isfinite(full_d).all())
+        self.assertTrue(torch.isfinite(stream_d).all())
+        self.assertLess((full_d - stream_d).abs().max().item(), 1e-6)
+        self.assertLess((full_w - stream_w).abs().max().item(), 1e-6)
+        self.assertLess((full_d - noisy_d).abs().max().item(), 1e-6)
+        self.assertLess((full_w - noisy_w).abs().max().item(), 1e-6)
 
     def test_gradient_flow_reaches_all_source_fusion_parameters(self):
         torch.manual_seed(23)

@@ -64,8 +64,7 @@ def inspect_pair(model, pair, device: torch.device) -> dict:
                 valid = torch.ones_like(ids, dtype=torch.bool)
                 x, _, _ = model._embed_text(ids, valid)
                 hidden, *_ = model._run_decoder_stack(x, valid, latents, all_valid=True)
-                q = hidden[:, -1]
-                _, weights = model.source_fusion(q, sp, sm, return_weights=True)
+                _, _, weights = model.source_fusion(hidden, valid, sp, sm, return_weights=True)
                 source_weights = {
                     "image": round(float(weights[0, 0].item()), 4),
                     "series": round(float(weights[0, 1].item()), 4),

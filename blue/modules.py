@@ -1965,13 +1965,16 @@ class DecoderBlock(nn.Module):
 
 
 class SourceGatedFusion(nn.Module):
-    """Pondération apprise par softmax sur les sources présentes, conditionnée par la consigne.
+    """Routage par log-sum-exp par token et softmax sur les sources présentes, découplé de la prévision.
 
     Chaque source non textuelle présente est résumée par la concaténation de sa moyenne
-    et de son maximum masqués (invariants au padding, aux permutations de graphe et à SE(3)).
-    La représentation issue du décodeur (normalisée par QK-Norm, avec écrêtage doux ±8)
-    calcule un softmax sur les seules sources non textuelles présentes (poids nuls lorsqu'aucune
-    n'est fournie) et ajoute une contribution résiduelle strictement neutre à l'initialisation.
+    et de son maximum masqués (invariants au padding, aux permutations de graphe et à SE(3)),
+    puis transformée non linéairement avant routage. Chaque position valide ``t`` du décodeur
+    score directement chaque source ``m`` via QK-Norm et écrêtage doux ``±8`` ; l'agrégation
+    par ``logsumexp`` en flux sur ``t`` (exacte sous cache incrémental, indépendante de la
+    position du mot-clé dans la consigne) produit les poids softmax sur les seules sources
+    présentes. Le résidu est ajouté après ``self.fusion`` (zéro à l'initialisation), ce qui
+    laisse intact le tronc partagé avec la tête de prévision.
     """
 
     NUM_SOURCES = 7
@@ -2004,15 +2007,24 @@ class SourceGatedFusion(nn.Module):
 
     def forward(
         self,
-        query: torch.Tensor,
+        hidden: torch.Tensor,
+        valid: torch.Tensor,
         source_pooled: torch.Tensor,
         source_present: torch.Tensor,
+        prev_state: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         return_weights: bool = False,
     ):
+        """Calculer le résidu de classification routé et le nouvel état ``logsumexp`` en flux.
+
+        ``hidden`` : ``[B, T, D]`` (ou ``[B, D]`` sans texte), ``valid`` : ``[B, T]`` booléen.
+        """
+        if hidden.ndim == 2:
+            hidden = hidden.unsqueeze(1)
+            valid = torch.ones((hidden.size(0), 1), dtype=torch.bool, device=hidden.device)
         _, n_src, _ = source_pooled.shape
         d = self.d_model
-        q = self.q_norm(self.query_proj(self.query_norm(query))).unsqueeze(1)  # [B, 1, D]
+        q = self.q_norm(self.query_proj(self.query_norm(hidden)))  # [B, T, D]
 
         present_f = source_present.to(source_pooled.dtype).unsqueeze(-1)
         h_src = F.silu(
@@ -2024,18 +2036,42 @@ class SourceGatedFusion(nn.Module):
         keys = self.k_norm(self.key_proj(normed_src) + id_keys.unsqueeze(0))  # [B, 7, D]
 
         with torch.autocast(device_type=q.device.type, enabled=False):
-            scores = torch.matmul(q.float(), keys.float().transpose(-2, -1)).squeeze(1) * (d ** -0.5)
-            # Écrêtage doux (±8) + softmax sur les seules sources présentes : impossible de fermer toutes les portes.
-            scores = 8.0 * torch.tanh(scores / 8.0)
+            token_scores = torch.matmul(q.float(), keys.float().transpose(-2, -1)) * (d ** -0.5)
+            # Écrêtage doux (±8) par token, puis logsumexp en flux sur les positions valides.
+            token_scores = 8.0 * torch.tanh(token_scores / 8.0)  # [B, T, 7]
+            valid_3d = valid.unsqueeze(-1)
+            masked_scores = token_scores.masked_fill(~valid_3d, -float("inf"))
+            chunk_max = masked_scores.amax(dim=1)  # [B, 7]
+            if prev_state is None:
+                new_max = chunk_max
+                safe_new_max = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+                cur_diff = torch.where(
+                    valid_3d, token_scores - safe_new_max.unsqueeze(1), torch.zeros_like(token_scores),
+                )
+                new_sum = torch.where(valid_3d, torch.exp(cur_diff), torch.zeros_like(token_scores)).sum(dim=1)
+            else:
+                prev_max, prev_sum = prev_state
+                new_max = torch.maximum(prev_max, chunk_max)
+                safe_new_max = torch.where(torch.isfinite(new_max), new_max, torch.zeros_like(new_max))
+                prev_finite = torch.isfinite(prev_max)
+                prev_diff = torch.where(prev_finite, prev_max - safe_new_max, torch.zeros_like(prev_max))
+                prev_scale = torch.where(prev_finite, torch.exp(prev_diff), torch.zeros_like(prev_max))
+                cur_diff = torch.where(
+                    valid_3d, token_scores - safe_new_max.unsqueeze(1), torch.zeros_like(token_scores),
+                )
+                chunk_sum = torch.where(valid_3d, torch.exp(cur_diff), torch.zeros_like(token_scores)).sum(dim=1)
+                new_sum = prev_sum * prev_scale + chunk_sum
+            source_scores = safe_new_max + torch.log(new_sum.clamp_min(1e-12))  # [B, 7]
             any_present = source_present.any(dim=-1, keepdim=True)
             safe_mask = torch.where(any_present, source_present, torch.ones_like(source_present))
-            scores = scores.masked_fill(~safe_mask, -float("inf"))
-            weights = torch.softmax(scores, dim=-1) * any_present.float()  # [B, 7]
+            source_scores = source_scores.masked_fill(~safe_mask, -float("inf"))
+            weights = torch.softmax(source_scores, dim=-1) * any_present.float()  # [B, 7]
         routed = torch.matmul(weights.unsqueeze(1).to(normed_src.dtype), normed_src).squeeze(1)  # [B, D]
         delta = self.out_proj(routed)
+        next_state = (new_max, new_sum)
         if return_weights:
-            return delta, weights
-        return delta
+            return delta, next_state, weights
+        return delta, next_state
 
 
 class QuantileForecastHead(nn.Module):

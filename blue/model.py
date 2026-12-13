@@ -50,9 +50,11 @@ class ModelCache:
     dense: bool | None = None
     # Padding à gauche de chaque ligne, retiré des positions absolues (None : aucun).
     position_shift: torch.Tensor | None = None
-    # Résumés par source non textuelle (activé uniquement avec source_gated_fusion).
+    # Résumés par source non textuelle et état logsumexp en flux (activé uniquement avec source_gated_fusion).
     source_pooled: torch.Tensor | None = None
     source_present: torch.Tensor | None = None
+    source_lse_max: torch.Tensor | None = None
+    source_lse_sum: torch.Tensor | None = None
 
 
 # Tokens que ``generate`` vient d'échantillonner (toujours dans le vocabulaire) : ``_validate`` ne les relit pas,
@@ -551,6 +553,10 @@ class Blue(nn.Module):
                 or cache.source_pooled.shape != (batch, SourceGatedFusion.NUM_SOURCES, 2 * c.d_model)
                 or cache.source_present is None
                 or cache.source_present.shape != (batch, SourceGatedFusion.NUM_SOURCES)
+                or cache.source_lse_max is None
+                or cache.source_lse_max.shape != (batch, SourceGatedFusion.NUM_SOURCES)
+                or cache.source_lse_sum is None
+                or cache.source_lse_sum.shape != (batch, SourceGatedFusion.NUM_SOURCES)
             ):
                 raise ValueError("Résumés par source incompatibles dans le cache")
             if cache.offset < 1 or any(
@@ -957,12 +963,17 @@ class Blue(nn.Module):
             fc_memory = memory_pooled + g_fc.to(memory_pooled.dtype) * attended[:, 1]
         else:
             cls_memory = fc_memory = memory_pooled
-        if self.source_fusion is not None:
-            cls_memory = cls_memory + self.source_fusion(
-                class_pooled, source_pooled, source_present,
-            )
-        class_pooled = self.fusion(torch.cat((class_pooled, cls_memory), -1))
+        class_base = self.fusion(torch.cat((class_pooled, cls_memory), -1))
         forecast_pooled = self.fusion(torch.cat((forecast_pooled, fc_memory), -1))
+        next_lse_max = next_lse_sum = None
+        if self.source_fusion is not None and input_ids is not None:
+            prev_lse = None if cache is None else (cache.source_lse_max, cache.source_lse_sum)
+            delta, (next_lse_max, next_lse_sum) = self.source_fusion(
+                hidden, valid, source_pooled, source_present, prev_lse,
+            )
+            class_pooled = class_base + delta
+        else:
+            class_pooled = class_base
         class_logits = self.classifier(class_pooled)
         forecast = self.forecaster(forecast_pooled, mean, scale, baseline)
         if self.forecast_adapter is not None and adapter_context is not None:
@@ -1133,7 +1144,8 @@ class Blue(nn.Module):
                                  adapter_context, episodic_memory=next_memory,
                                  ngram_tail=next_ngram_tail, ngram_tail_valid=next_ngram_valid, dense=dense,
                                  position_shift=position_shift,
-                                 source_pooled=source_pooled, source_present=source_present)
+                                 source_pooled=source_pooled, source_present=source_present,
+                                 source_lse_max=next_lse_max, source_lse_sum=next_lse_sum)
                       if use_cache else None)
         return BlueOutput(logits, class_logits, forecast, total if supervised else None,
                           losses, torch.stack(usage), next_cache, auxiliary_text_losses, valid.sum(),
